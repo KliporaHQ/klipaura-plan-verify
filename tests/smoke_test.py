@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Smoke tests: mock evaluator + scripted mock model, zero credits.
+
+Test 1 happy path: recon -> exec -> write -> finish refused (verify gate)
+  -> read verify -> finish (deterministic checker exec) -> done.
+Test 2 cancel during slow model call -> done frame.
+Test 3 MCP: mock MCP server via evaluator http handling — initialize,
+  notifications/initialized, tools/list pagination (2 pages), tools/call
+  success (SSE reply) + tools/call error handled gracefully.
+Test 4 deterministic checker: finish claiming missing + empty files is
+  refused with detail; model fixes files; finish accepted.
+Test 5 constraint ledger: registered hard constraint left unknown blocks
+  finish (unknown != PASS) with exact list; pass+evidence allows finish;
+  ledger summary lands in the done frame.
+Test 6 circuit breaker: identical failing exec twice trips the breaker;
+  third identical call is blocked without reaching the evaluator; a
+  different call still runs.
+Test 7 ablation: HARNESS_VERIFY_GATE=off allows immediate finish (no
+  verify/ledger refusal) while the deterministic checker still runs.
+"""
+import asyncio
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import websockets
+
+HARNESS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def sse_tool_call(call_id, name, args, content=""):
+    chunks = [
+        {"choices": [{"delta": {"content": content}, "finish_reason": None}]},
+        {"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": call_id, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)}}]},
+            "finish_reason": None}]},
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+         "usage": {"prompt_tokens": 100, "completion_tokens": 20}},
+    ]
+    return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+
+
+SCRIPT1 = [
+    ("exec", {"command": "cat input.txt"}, "Plan: deliverable report.md; constraint: load >= 10 kN."),
+    ("exec", {"command": "python3 -c \"print(6*2)\""}, "Calculating."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nDesign load = 12 kN (>= 10 kN required). OK.\n"},
+     "Writing deliverable."),
+    ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]}, "Done early."),
+    ("read_file", {"path": "report.md"}, "Verifying from disk."),
+    ("finish", {"summary": "Deliverable: report.md with design load 12 kN, "
+                            "verified against >=10 kN constraint.",
+                "deliverables": ["report.md"]}, "Verified."),
+]
+
+SCRIPT_MCP = [
+    ("mcp_call", {"server": "apps", "tool": "get_load", "arguments": {}},
+     "Plan: query MCP app for required load; deliverable report.md."),
+    ("mcp_call", {"server": "apps", "tool": "explode", "arguments": {}},
+     "Trying second MCP tool."),
+    ("exec", {"command": "python3 -c \"print(15*1.2)\""}, "MCP error noted; calculating with safety factor."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nRequired 15 kN (MCP), design load = 18 kN. OK.\n"},
+     "Writing deliverable."),
+    ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]}, "Done early."),
+    ("read_file", {"path": "report.md"}, "Verifying from disk."),
+    ("finish", {"summary": "Deliverable: report.md, design load 18 kN vs 15 kN required via MCP.",
+                "deliverables": ["report.md"]}, "Verified."),
+]
+
+SCRIPT_CHECKER = [
+    ("constraint_ledger", {"action": "declare_none"},
+     "Plan: no hard constraints beyond producing the three files."),
+    ("write_file", {"path": "report.md", "content": "# Report\nLoad 12 kN.\n"},
+     "Plan: deliverables report.md, calc.xlsx, notes.txt."),
+    ("write_file", {"path": "notes.txt", "content": ""}, "Writing notes (empty)."),
+    ("finish", {"summary": "All done", "deliverables": ["report.md"]}, "Done early."),
+    ("read_file", {"path": "report.md"}, "Verifying."),
+    ("finish", {"summary": "Deliverables: report.md, calc.xlsx, notes.txt",
+                "deliverables": ["report.md", "calc.xlsx", "notes.txt"]},
+     "Claiming all three."),
+    ("write_file", {"path": "calc.xlsx", "content": "fake-xlsx-bytes"},
+     "Checker refused; creating missing calc.xlsx."),
+    ("write_file", {"path": "notes.txt", "content": "Assumptions documented.\n"},
+     "Filling empty notes.txt."),
+    ("finish", {"summary": "Deliverables: report.md, calc.xlsx, notes.txt — all verified.",
+                "deliverables": ["report.md", "calc.xlsx", "notes.txt"]},
+     "Fixed; finishing."),
+]
+
+
+SCRIPT_LEDGER = [
+    ("constraint_ledger",
+     {"action": "register", "constraints": [
+         {"id": "C1", "description": "design load >= 10 kN",
+          "type": "hard", "source": "instruction"}]},
+     "Plan: deliverable report.md; registering hard constraint C1."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nDesign load = 12 kN (>= 10 kN). OK.\n"},
+     "Writing deliverable."),
+    ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]},
+     "Done early."),
+    ("read_file", {"path": "report.md"}, "Verifying from disk."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                "deliverables": ["report.md"]},
+     "Finishing with C1 still unknown (must be refused)."),
+    ("constraint_ledger",
+     {"action": "update", "id": "C1", "status": "pass",
+      "evidence": "report.md states 12 kN >= 10 kN required"},
+     "Ledger refused; recording verified pass with evidence."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN, C1 verified.",
+                "deliverables": ["report.md"]}, "Verified; finishing."),
+]
+
+_FAIL_CMD = "python3 -c \"import sys; sys.stderr.write('boom'); sys.exit(3)\""
+SCRIPT_CIRCUIT = [
+    ("exec", {"command": _FAIL_CMD}, "Plan: run calc; deliverable report.md."),
+    ("exec", {"command": _FAIL_CMD}, "Retrying identical failing command."),
+    ("exec", {"command": _FAIL_CMD},
+     "Third identical call (must be blocked by circuit breaker)."),
+    ("exec", {"command": "python3 -c \"print(6*2)\""},
+     "Pivoting to a different command."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nDesign load = 12 kN. OK.\n"},
+     "Writing deliverable."),
+    ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]},
+     "Done early."),
+    ("read_file", {"path": "report.md"}, "Verifying from disk."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                "deliverables": ["report.md"]}, "Verified."),
+    # repeat of last entry absorbs the one-time no-constraints nudge
+]
+
+SCRIPT_ABLATION = [
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nDesign load = 12 kN. OK.\n"},
+     "Plan: deliverable report.md; ablation run, finishing immediately."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                "deliverables": ["report.md"]}, "Early finish (ablation)."),
+]
+
+
+class MockModel(BaseHTTPRequestHandler):
+    script = SCRIPT1
+    delay = 0
+    counter = 0
+    bodies = []
+    lock = threading.Lock()
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        if type(self).delay:
+            import time; time.sleep(type(self).delay)
+        with type(self).lock:
+            i = type(self).counter
+            type(self).counter += 1
+            type(self).bodies.append(raw.decode("utf-8", "replace"))
+        name, args, content = type(self).script[min(i, len(type(self).script) - 1)]
+        body = sse_tool_call(f"call_{i}", name, args, content).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def start_model(script=SCRIPT1, delay=0):
+    cls = type("M", (MockModel,), {"counter": 0, "delay": delay,
+                                   "script": script, "bodies": [],
+                                   "lock": threading.Lock()})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), cls)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1], cls
+
+
+def start_harness(model_port, harness_port, extra_env=None):
+    env = {**os.environ, "PORT": str(harness_port),
+           "MODEL_BASE_URL": f"http://127.0.0.1:{model_port}/v1",
+           "MODEL_API_KEY": "test-key", "MODEL_NAME": "mock-model",
+           "HARNESS_TRUST_ENV": "0", **(extra_env or {})}
+    return subprocess.Popen(
+        [sys.executable, os.path.join(HARNESS_DIR, "serve.py")],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+# ---------------- mock MCP server (inside mock evaluator) ----------------
+MCP_LOG = []
+
+
+def mock_mcp(msg):
+    """Handle one evaluator http request to the mock MCP server."""
+    body = json.loads(base64.b64decode(msg.get("body_b64") or "") or b"{}")
+    method = body.get("method")
+    headers = msg.get("headers") or {}
+    MCP_LOG.append({"method": method, "params": body.get("params"),
+                    "session": headers.get("Mcp-Session-Id"),
+                    "proto": headers.get("MCP-Protocol-Version")})
+    rid = body.get("id")
+
+    def reply(payload, status=200, extra_headers=None, sse=False):
+        raw = (f"event: message\ndata: {json.dumps(payload)}\n\n" if sse
+               else json.dumps(payload))
+        return {"type": "result", "id": msg["id"], "ok": True, "status": status,
+                "headers": {"Content-Type": "text/event-stream" if sse else "application/json",
+                            **(extra_headers or {})},
+                "body_b64": base64.b64encode(raw.encode()).decode(),
+                "truncated": False}
+
+    if method == "initialize":
+        return reply({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "mock-apps", "version": "1.0"}}},
+            extra_headers={"Mcp-Session-Id": "sess-123"})
+    if method == "notifications/initialized":
+        return {"type": "result", "id": msg["id"], "ok": True, "status": 202,
+                "headers": {}, "body_b64": "", "truncated": False}
+    if method == "tools/list":
+        cursor = (body.get("params") or {}).get("cursor")
+        if not cursor:
+            return reply({"jsonrpc": "2.0", "id": rid, "result": {
+                "tools": [{"name": "get_load",
+                           "description": "Returns required design load",
+                           "inputSchema": {"type": "object", "properties": {}}}],
+                "nextCursor": "page2"}})
+        return reply({"jsonrpc": "2.0", "id": rid, "result": {
+            "tools": [{"name": "explode",
+                       "description": "Always errors (test tool)",
+                       "inputSchema": {"type": "object", "properties": {}}}]}})
+    if method == "tools/call":
+        tool = (body.get("params") or {}).get("name")
+        if tool == "get_load":
+            return reply({"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": "required load = 15 kN"}],
+                "isError": False}}, sse=True)  # exercise SSE parsing
+        return reply({"jsonrpc": "2.0", "id": rid, "error": {
+            "code": -32000, "message": "explode tool failed: simulated CAD error"}})
+    return reply({"jsonrpc": "2.0", "id": rid,
+                  "error": {"code": -32601, "message": f"unknown {method}"}})
+
+
+async def wait_ready(proc, port):
+    import socket
+    for _ in range(100):
+        if proc.poll() is not None:
+            raise RuntimeError(f"harness exited early: {proc.stdout.read()}")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return
+        except OSError:
+            await asyncio.sleep(0.2)
+    raise RuntimeError(f"harness on {port} never became ready")
+
+
+async def run_evaluator(harness_port, workdir, cancel_after=None,
+                        mcp_servers=None, instruction=None):
+    frames, requests = [], []
+    async with websockets.connect(f"ws://127.0.0.1:{harness_port}",
+                                  max_size=16 * 2**20) as ws:
+        await ws.send(json.dumps({
+            "type": "task", "protocol": 1, "session": "smoke",
+            "instruction": instruction or (
+                "Read input.txt. Produce report.md stating a design "
+                "load of at least 10 kN with calculation."),
+            "workdir": workdir,
+            "limits": {"agent_timeout_sec": 300, "exec_timeout_sec": 600,
+                       "max_output_bytes": 100000, "max_write_bytes": 10000000},
+            "mcp_servers": mcp_servers or []}))
+        if cancel_after:
+            async def canceller():
+                await asyncio.sleep(cancel_after)
+                await ws.send(json.dumps({"type": "cancel", "reason": "timeout"}))
+            asyncio.create_task(canceller())
+        while True:
+            raw = await asyncio.wait_for(ws.recv(), timeout=60)
+            msg = json.loads(raw)
+            frames.append(msg)
+            kind = msg.get("type")
+            if kind in ("done", "error"):
+                return frames, requests
+            if kind in ("log", "usage"):
+                continue
+            requests.append(kind)
+            rid = msg["id"]
+            if kind == "http":
+                reply = mock_mcp(msg)
+            elif kind == "exec":
+                p = subprocess.run(["bash", "-c", msg["command"]], cwd=workdir,
+                                   capture_output=True, text=True, timeout=60)
+                reply = {"type": "result", "id": rid, "exit_code": p.returncode,
+                         "output": p.stdout + p.stderr,
+                         "truncated": False, "timed_out": False}
+            elif kind == "read_file":
+                path = os.path.join(workdir, msg["path"])
+                if os.path.isfile(path):
+                    data = open(path, "rb").read()
+                    reply = {"type": "result", "id": rid, "ok": True,
+                             "content_b64": base64.b64encode(data).decode(),
+                             "size": len(data), "truncated": False}
+                else:
+                    reply = {"type": "result", "id": rid, "ok": False,
+                             "error": "no such file"}
+            elif kind == "write_file":
+                path = os.path.join(workdir, msg["path"])
+                os.makedirs(os.path.dirname(path) or workdir, exist_ok=True)
+                data = base64.b64decode(msg["content_b64"])
+                with open(path, "ab" if msg.get("append") else "wb") as fh:
+                    fh.write(data)
+                reply = {"type": "result", "id": rid, "ok": True, "size": len(data)}
+            else:
+                reply = {"type": "result", "id": rid, "ok": False,
+                         "error": f"unsupported {kind}"}
+            await ws.send(json.dumps(reply))
+
+
+async def main():
+    failures = []
+
+    # ---- Test 1: happy path + verify gate + deterministic checker ----
+    model, mport, _ = start_model()
+    proc = start_harness(mport, 18765)
+    await wait_ready(proc, 18765)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            open(os.path.join(workdir, "input.txt"), "w").write("required >= 10 kN\n")
+            frames, requests = await run_evaluator(18765, workdir)
+            report_path = os.path.join(workdir, "report.md")
+            report = open(report_path).read() if os.path.exists(report_path) else ""
+        done = [f for f in frames if f["type"] == "done"]
+        usage = [f for f in frames if f["type"] == "usage"]
+        print("TEST1 requests:", requests)
+        print("TEST1 report.md:", repr(report))
+        print("TEST1 done:", done[0]["final_message"] if done else None)
+        print("TEST1 usage frames:", len(usage))
+        # last exec = deterministic deliverable checker
+        if requests != ["exec", "exec", "exec", "write_file", "read_file", "exec"]:
+            failures.append(f"test1 unexpected request sequence {requests}")
+        if "12 kN" not in report:
+            failures.append("test1 report.md missing calculation")
+        if not done or "report.md" not in done[0]["final_message"]:
+            failures.append("test1 done frame missing/incorrect")
+        if not done or "deliverables verified on disk" not in done[0]["final_message"]:
+            failures.append("test1 deterministic check detail missing from done")
+        if not usage:
+            failures.append("test1 no usage frames")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 2: cancel during slow model call ----
+    model, mport, _ = start_model(delay=30)
+    proc = start_harness(mport, 18766)
+    await wait_ready(proc, 18766)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(18766, workdir, cancel_after=3)
+        done = [f for f in frames if f["type"] == "done"]
+        print("TEST2 requests:", requests)
+        print("TEST2 done:", done[0]["final_message"][:120] if done else None)
+        if not done or "cancelled" not in done[0]["final_message"]:
+            failures.append("test2 cancel did not produce done frame")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 3: MCP discovery (pagination) + call + error handling ----
+    MCP_LOG.clear()
+    model, mport, model_cls = start_model(script=SCRIPT_MCP)
+    proc = start_harness(mport, 18767)
+    await wait_ready(proc, 18767)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(
+                18767, workdir,
+                mcp_servers=[{"name": "apps",
+                              "url": "http://127.0.0.1:8000/mcp/",
+                              "transport": "streamable-http"}],
+                instruction="Use the apps MCP tools to get the required load. "
+                            "Produce report.md with design load and safety factor.")
+            report = open(os.path.join(workdir, "report.md")).read()
+        done = [f for f in frames if f["type"] == "done"]
+        methods = [e["method"] for e in MCP_LOG]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST3 requests:", requests)
+        print("TEST3 MCP methods:", methods)
+        print("TEST3 MCP sessions:", [e["session"] for e in MCP_LOG])
+        print("TEST3 done:", done[0]["final_message"] if done else None)
+        if methods != ["initialize", "notifications/initialized",
+                       "tools/list", "tools/list",
+                       "tools/call", "tools/call"]:
+            failures.append(f"test3 MCP method sequence wrong: {methods}")
+        if MCP_LOG[1]["session"] != "sess-123":
+            failures.append("test3 Mcp-Session-Id not echoed after initialize")
+        if "get_load" not in bodies or "explode" not in bodies:
+            failures.append("test3 paginated tool catalog not shown to model")
+        if "required load = 15 kN" not in bodies:
+            failures.append("test3 MCP SSE result not returned to model")
+        if "simulated CAD error" not in bodies:
+            failures.append("test3 MCP error not returned gracefully to model")
+        if "18 kN" not in report or not done:
+            failures.append("test3 report/done incorrect")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 4: deterministic checker refuses missing + empty claims ----
+    model, mport, model_cls = start_model(script=SCRIPT_CHECKER)
+    proc = start_harness(mport, 18768)
+    await wait_ready(proc, 18768)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(
+                18768, workdir,
+                instruction="Produce report.md, calc.xlsx and notes.txt.")
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST4 requests:", requests)
+        print("TEST4 done:", done[0]["final_message"] if done else None)
+        if "deterministic deliverable check FAILED" not in bodies:
+            failures.append("test4 checker refusal not sent to model")
+        if "calc.xlsx (does not exist)" not in bodies:
+            failures.append("test4 missing-file detail not sent to model")
+        if "notes.txt (empty, 0 bytes)" not in bodies:
+            failures.append("test4 empty-file detail not sent to model")
+        if not done or "deliverables verified on disk" not in done[0]["final_message"]:
+            failures.append("test4 final finish not accepted after fixes")
+        # checker execs: refused finish + accepted finish = at least 2 stat execs
+        if requests.count("exec") < 3:  # recon + 2 checker runs
+            failures.append(f"test4 expected >=3 execs, got {requests}")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 5: constraint ledger unknown blocks, pass allows ----
+    model, mport, model_cls = start_model(script=SCRIPT_LEDGER)
+    proc = start_harness(mport, 18769)
+    await wait_ready(proc, 18769)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(18769, workdir)
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST5 requests:", requests)
+        print("TEST5 done:", done[0]["final_message"] if done else None)
+        if "deterministic constraint assertion FAILED" not in bodies:
+            failures.append("test5 ledger refusal not sent to model")
+        if "C1 [unknown] design load >= 10 kN" not in bodies:
+            failures.append("test5 exact blocking constraint not listed")
+        if not done or "Constraint ledger: 1/1 hard constraints pass" \
+                not in done[0]["final_message"]:
+            failures.append("test5 ledger summary missing from done frame")
+        if not done or "deliverables verified on disk" not in done[0]["final_message"]:
+            failures.append("test5 finish not accepted after ledger pass")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 6: circuit breaker blocks 3rd identical failing call ----
+    model, mport, model_cls = start_model(script=SCRIPT_CIRCUIT)
+    proc = start_harness(mport, 18770)
+    await wait_ready(proc, 18770)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(18770, workdir)
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST6 requests:", requests)
+        print("TEST6 done:", done[0]["final_message"][:200] if done else None)
+        if "CIRCUIT BREAKER TRIPPED" not in bodies:
+            failures.append("test6 breaker trip message not sent to model")
+        if "identical call already failed" not in bodies:
+            failures.append("test6 blocked-retry message not sent to model")
+        # execs reaching evaluator: recon + 2 failing + 1 pivot + checker.
+        # The blocked 3rd identical call must NOT appear.
+        if requests.count("exec") != 5:
+            failures.append(f"test6 expected 5 execs (blocked call excluded), "
+                            f"got {requests}")
+        if not done or "deliverables verified on disk" not in done[0]["final_message"]:
+            failures.append("test6 finish not accepted after pivot")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 7: ablation HARNESS_VERIFY_GATE=off allows early finish ----
+    model, mport, model_cls = start_model(script=SCRIPT_ABLATION)
+    proc = start_harness(mport, 18771,
+                         extra_env={"HARNESS_VERIFY_GATE": "off"})
+    await wait_ready(proc, 18771)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(18771, workdir)
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST7 requests:", requests)
+        print("TEST7 done:", done[0]["final_message"] if done else None)
+        if requests != ["exec", "write_file", "exec"]:
+            failures.append(f"test7 unexpected request sequence {requests} "
+                            "(early finish or checker broken)")
+        if "Finish refused" in bodies:
+            failures.append("test7 verify/ledger refusal leaked into ablation")
+        if not done or "deliverables verified on disk" not in done[0]["final_message"]:
+            failures.append("test7 checker detail missing (checker must stay on)")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    if failures:
+        print("SMOKE FAIL:", failures)
+        sys.exit(1)
+    print("SMOKE PASS: happy path + verify gate + cancel + MCP + deterministic "
+          "checker + constraint ledger + circuit breaker + ablation switch")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

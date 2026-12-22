@@ -1,0 +1,1064 @@
+#!/usr/bin/env python3
+"""KLIPAURA agent harness for Physical-Engineering's Last Exam (protocol v1).
+
+Written from scratch against the documented wire protocol. Design (v3):
+recon -> plan (deliverables + hard constraints registered in a ledger)
+-> execute tool loop (circuit breaker on repeated identical failures)
+-> independent verify pass (ledger audit + fix loop) -> deterministic
+pre-finish assertion (unknown != PASS) + deliverable checker -> done.
+HARNESS_VERIFY_GATE=off ablates the verify/ledger finish refusals only
+(for ablation runs); the deliverable checker always stays on.
+
+The model is reached through an OpenAI-compatible Chat Completions endpoint
+taken from MODEL_BASE_URL / MODEL_API_KEY / MODEL_NAME (OPENAI_* fallback).
+No keys live in this repository. No provider-hosted tools are used; every
+tool below executes inside the task container via the evaluator bridge.
+"""
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import re
+import shlex
+import sys
+import time
+import traceback
+
+import httpx
+import websockets
+
+MAX_FRAME = 16 * 2**20
+TOOL_RESULT_CAP = 12_000          # chars returned to the model per tool call
+CONTEXT_SOFT_CAP = 260_000        # chars before old tool results are shrunk
+DEFAULT_MAX_TURNS = 220
+
+
+def env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def truncate(text, cap=TOOL_RESULT_CAP):
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = json.dumps(text, default=str)
+    if len(text) <= cap:
+        return text
+    head, tail = cap * 2 // 3, cap // 3
+    return (text[:head] + f"\n...[truncated {len(text) - cap} chars]...\n"
+            + text[-tail:])
+
+
+class Cancelled(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Evaluator bridge (protocol v1)
+# --------------------------------------------------------------------------
+class Bridge:
+    def __init__(self, ws):
+        self.ws = ws
+        self.pending = {}
+        self.counter = 0
+        self.cancelled = asyncio.Event()
+        self.send_lock = asyncio.Lock()
+        self.reader = asyncio.create_task(self._read_loop())
+
+    async def _read_loop(self):
+        try:
+            async for raw in self.ws:
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                kind = msg.get("type")
+                if kind == "cancel":
+                    self.cancelled.set()
+                    for fut in list(self.pending.values()):
+                        if not fut.done():
+                            fut.set_exception(Cancelled("cancelled by evaluator"))
+                elif kind == "result":
+                    fut = self.pending.pop(str(msg.get("id")), None)
+                    if fut and not fut.done():
+                        fut.set_result(msg)
+        except Exception:
+            self.cancelled.set()
+            for fut in list(self.pending.values()):
+                if not fut.done():
+                    fut.set_exception(Cancelled("connection closed"))
+
+    async def _send(self, obj):
+        data = json.dumps(obj)
+        if len(data.encode()) > MAX_FRAME - 1024:
+            raise ValueError("frame exceeds 16 MiB limit")
+        async with self.send_lock:
+            await self.ws.send(data)
+
+    async def request(self, payload, wait_sec):
+        if self.cancelled.is_set():
+            raise Cancelled("cancelled")
+        self.counter += 1
+        rid = str(self.counter)
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = fut
+        try:
+            await self._send({**payload, "id": rid})
+            return await asyncio.wait_for(fut, timeout=wait_sec)
+        finally:
+            self.pending.pop(rid, None)
+
+    async def exec(self, command, timeout_sec=300):
+        timeout_sec = max(1, min(int(timeout_sec), 600))
+        return await self.request(
+            {"type": "exec", "command": command, "timeout_sec": timeout_sec},
+            wait_sec=timeout_sec + 60)
+
+    async def read_file(self, path):
+        return await self.request({"type": "read_file", "path": path}, 180)
+
+    async def write_file(self, path, content_bytes, append=False):
+        # Chunk to stay well under the 10 MB write cap / 16 MiB frame cap.
+        chunk = 4 * 2**20
+        result = {"ok": True, "size": 0}
+        first = True
+        for i in range(0, max(len(content_bytes), 1), chunk):
+            part = content_bytes[i:i + chunk]
+            result = await self.request(
+                {"type": "write_file", "path": path,
+                 "content_b64": base64.b64encode(part).decode(),
+                 "append": append or not first}, 300)
+            first = False
+            if not result.get("ok"):
+                return result
+        return result
+
+    async def http(self, method, url, headers=None, body=b"", timeout_sec=300):
+        payload = {"type": "http", "method": method, "url": url,
+                   "headers": headers or {}, "timeout_sec": int(timeout_sec)}
+        if body:
+            payload["body_b64"] = base64.b64encode(body).decode()
+        return await self.request(payload, wait_sec=int(timeout_sec) + 60)
+
+    async def log(self, text):
+        try:
+            await self._send({"type": "log", "text": str(text)[:4000]})
+        except Exception:
+            pass
+
+    async def usage(self, model, usage):
+        if not usage:
+            return
+        try:
+            await self._send({
+                "type": "usage", "model": model,
+                "input_tokens": int(usage.get("prompt_tokens") or 0),
+                "output_tokens": int(usage.get("completion_tokens") or 0),
+                "cache_read_tokens": int(
+                    (usage.get("prompt_tokens_details") or {})
+                    .get("cached_tokens") or 0)})
+        except Exception:
+            pass
+
+    async def done(self, summary):
+        await self._send({"type": "done",
+                          "final_message": truncate(summary, 900_000)})
+
+    async def error(self, message):
+        await self._send({"type": "error", "message": str(message)[:4000]})
+
+    def close(self):
+        self.reader.cancel()
+
+
+# --------------------------------------------------------------------------
+# MCP client (streamable HTTP, via bridge http requests into task container)
+# --------------------------------------------------------------------------
+class McpServer:
+    def __init__(self, bridge, name, url):
+        self.bridge, self.name, self.url = bridge, name, url
+        self.session_id = None
+        self.protocol_version = None
+        self.tools = []
+        self.rpc_id = 0
+
+    async def _rpc(self, method, params=None, notify=False):
+        self.rpc_id += 1
+        body = {"jsonrpc": "2.0", "method": method}
+        if not notify:
+            body["id"] = self.rpc_id
+        if params is not None:
+            body["params"] = params
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        if self.protocol_version:
+            headers["MCP-Protocol-Version"] = self.protocol_version
+        res = await self.bridge.http("POST", self.url, headers,
+                                     json.dumps(body).encode())
+        resp_headers = {k.lower(): v for k, v in (res.get("headers") or {}).items()}
+        if resp_headers.get("mcp-session-id"):
+            self.session_id = resp_headers["mcp-session-id"]
+        raw = base64.b64decode(res.get("body_b64") or "").decode("utf-8", "replace")
+        if notify:
+            return None
+        # Reply is either plain JSON or an SSE stream of data: lines.
+        candidates = [raw] + [ln[5:].strip() for ln in raw.splitlines()
+                              if ln.startswith("data:")]
+        for cand in candidates:
+            try:
+                parsed = json.loads(cand)
+            except Exception:
+                continue
+            if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
+                return parsed
+        return {"error": {"message": f"unparseable MCP reply: {raw[:500]}"}}
+
+    async def discover(self):
+        init = await self._rpc("initialize", {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "klipaura-harness", "version": "1.0"}})
+        result = (init or {}).get("result") or {}
+        self.protocol_version = result.get("protocolVersion") or self.protocol_version
+        await self._rpc("notifications/initialized", notify=True)
+        cursor = None
+        for _ in range(20):  # paginate tools/list, bounded
+            params = {"cursor": cursor} if cursor else {}
+            page = await self._rpc("tools/list", params)
+            result = (page or {}).get("result") or {}
+            self.tools.extend(result.get("tools") or [])
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
+        return self.tools
+
+    async def call(self, tool, arguments):
+        reply = await self._rpc("tools/call",
+                                {"name": tool, "arguments": arguments or {}})
+        return reply
+
+
+# --------------------------------------------------------------------------
+# Model client (OpenAI-compatible, streaming, retry with backoff)
+# --------------------------------------------------------------------------
+class ModelClient:
+    def __init__(self):
+        self.base = (os.environ.get("MODEL_BASE_URL")
+                     or os.environ.get("OPENAI_BASE_URL") or "").rstrip("/")
+        self.key = (os.environ.get("MODEL_API_KEY")
+                    or os.environ.get("OPENAI_API_KEY") or "")
+        self.model = (os.environ.get("MODEL_NAME")
+                      or os.environ.get("MODEL_API", "").split("/")[-1]
+                      or "claude-opus-5-5")
+        self.max_tokens = env_int("HARNESS_MAX_TOKENS", 32000)
+        self.reasoning_effort = os.environ.get("HARNESS_REASONING_EFFORT") or None
+        # In evaluation, model traffic must use the egress proxy from env
+        # (HTTPS_PROXY etc.), so trust_env stays on; local tests may opt out.
+        trust_env = os.environ.get("HARNESS_TRUST_ENV", "1") != "0"
+        self.http = httpx.AsyncClient(
+            timeout=httpx.Timeout(1800.0, connect=60.0), trust_env=trust_env)
+
+    def _marked(self, messages):
+        """Claude prompt-cache breakpoints on system + newest message."""
+        if "claude" not in self.model.lower():
+            return messages
+        out = [dict(m) for m in messages]
+        idx = {0, len(out) - 1}
+        for i in idx:
+            content = out[i].get("content")
+            if isinstance(content, str) and content:
+                out[i]["content"] = [{"type": "text", "text": content,
+                                      "cache_control": {"type": "ephemeral"}}]
+        return out
+
+    async def chat(self, messages, tools):
+        if not self.base:
+            raise RuntimeError("MODEL_BASE_URL is not set")
+        last_err = None
+        max_tokens = self.max_tokens
+        for attempt in range(6):
+            payload = {"model": self.model, "messages": self._marked(messages),
+                       "tools": tools, "tool_choice": "auto",
+                       "max_tokens": max_tokens, "stream": True,
+                       "stream_options": {"include_usage": True}}
+            if self.reasoning_effort:
+                payload["reasoning_effort"] = self.reasoning_effort
+            try:
+                return await self._stream_once(payload)
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                body = ""
+                try:
+                    body = exc.response.text[:500]
+                except Exception:
+                    pass
+                last_err = RuntimeError(f"model HTTP {status}: {body}")
+                if status == 400 and max_tokens > 4096:
+                    max_tokens //= 2  # likely output-token limit; shrink, retry
+                    continue
+                if status not in (408, 409, 429) and status < 500:
+                    raise last_err
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_err = exc
+            await asyncio.sleep(min(120, 5 * (3 ** attempt)))
+        raise RuntimeError(f"model call failed after retries: {last_err}")
+
+    async def _stream_once(self, payload):
+        headers = {"Authorization": f"Bearer {self.key}",
+                   "Content-Type": "application/json"}
+        content_parts, tool_calls, usage, finish = [], {}, None, None
+        async with self.http.stream("POST", f"{self.base}/chat/completions",
+                                    json=payload, headers=headers) as resp:
+            if resp.status_code >= 400:
+                await resp.aread()
+                raise httpx.HTTPStatusError(
+                    f"HTTP {resp.status_code}", request=resp.request, response=resp)
+            ctype = resp.headers.get("content-type", "")
+            if "text/event-stream" not in ctype:
+                data = json.loads(await resp.aread() or b"{}")
+                msg = ((data.get("choices") or [{}])[0].get("message") or {})
+                return {"content": msg.get("content") or "",
+                        "tool_calls": msg.get("tool_calls") or [],
+                        "usage": data.get("usage")}
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except Exception:
+                    continue
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                for choice in chunk.get("choices") or []:
+                    finish = choice.get("finish_reason") or finish
+                    delta = choice.get("delta") or {}
+                    if delta.get("content"):
+                        content_parts.append(delta["content"])
+                    for tc in delta.get("tool_calls") or []:
+                        slot = tool_calls.setdefault(tc.get("index", 0), {
+                            "id": "", "type": "function",
+                            "function": {"name": "", "arguments": ""}})
+                        if tc.get("id"):
+                            slot["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            slot["function"]["arguments"] += fn["arguments"]
+        calls = [tool_calls[k] for k in sorted(tool_calls)]
+        for i, call in enumerate(calls):
+            if not call["id"]:
+                call["id"] = f"call_{i}"
+        return {"content": "".join(content_parts), "tool_calls": calls,
+                "usage": usage, "finish_reason": finish}
+
+
+# --------------------------------------------------------------------------
+# Agent
+# --------------------------------------------------------------------------
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "exec",
+        "description": "Run a bash command in the task container (fresh subshell each call; files persist, cd/env do not). Use python3 scripts for calculations.",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string"},
+            "timeout_sec": {"type": "integer", "description": "Default 300, max 600"}},
+            "required": ["command"]}}},
+    {"type": "function", "function": {
+        "name": "read_file",
+        "description": "Read a file from the task container (text returned, truncated if large).",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "write_file",
+        "description": "Write text content to a file in the task container, creating parent directories.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"},
+            "append": {"type": "boolean"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "mcp_call",
+        "description": "Call a tool on one of the task's MCP servers (documents, spreadsheets, email, CAD). Only available when MCP servers were listed in the task briefing.",
+        "parameters": {"type": "object", "properties": {
+            "server": {"type": "string"}, "tool": {"type": "string"},
+            "arguments": {"type": "object"}},
+            "required": ["server", "tool"]}}},
+    {"type": "function", "function": {
+        "name": "constraint_ledger",
+        "description": "Hard-constraint ledger. action=register early (plan phase) with constraints=[{id, description, type ('hard' default or 'soft'), source}]; action=update with id, status (pass/fail/unknown/blocked/infeasible) and evidence (required for pass/fail/infeasible); action=declare_none only if the task truly has no hard constraints; action=list to view. Finish is deterministically refused while any hard constraint is unknown/fail/blocked — unknown is NOT a pass.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string",
+                       "enum": ["register", "update", "declare_none", "list"]},
+            "constraints": {"type": "array", "items": {"type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "description": {"type": "string"},
+                    "type": {"type": "string"},
+                    "source": {"type": "string"},
+                    "status": {"type": "string"}},
+                "required": ["id", "description"]}},
+            "id": {"type": "string"},
+            "status": {"type": "string",
+                       "enum": ["pass", "fail", "unknown", "blocked",
+                                "infeasible"]},
+            "evidence": {"type": "string"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "finish",
+        "description": "Finish the task. Only after deliverables are written AND verified. Summary must list every deliverable file path and what it contains. The harness deterministically checks that every claimed deliverable file exists in the container and is non-empty before accepting.",
+        "parameters": {"type": "object", "properties": {
+            "summary": {"type": "string"},
+            "deliverables": {"type": "array", "items": {"type": "string"},
+                             "description": "Exact container paths of every deliverable file. Empty list only if the deliverable lives entirely in an MCP application (e.g. sent email) with no files."}},
+            "required": ["summary", "deliverables"]}}},
+]
+
+SYSTEM_PROMPT = """You are an autonomous engineering agent completing a real-world \
+physical-engineering task (structural, civil, electrical or mechanical) inside an \
+isolated container with no internet access. Your deliverable files and final summary \
+are graded by automated checks and/or an expert rubric judge.
+
+Working method — follow it strictly:
+1. RECON: explore the working directory and read every relevant project file before \
+deciding anything. Inventory any MCP application tools listed in the briefing.
+2. PLAN: state explicitly (a) the exact deliverable files you will produce and their \
+paths/formats, (b) every hard constraint in the instruction (safety, feasibility, \
+codes, limits, required values), (c) the calculation/design approach. Register every \
+hard constraint immediately with the constraint_ledger tool (action=register; or \
+action=declare_none only if there truly are none). Breaking any hard constraint caps \
+the score, so the ledger governs everything; unknown is NOT a pass.
+3. EXECUTE: do the engineering with tools. Write Python scripts for all calculations \
+(never mental arithmetic for graded numbers), keep units explicit and consistent, \
+show working, assumptions, references to codes/standards, and safety factors in the \
+deliverable. Prefer deliverable formats graders can read: .md/.txt/.csv/.json/.py, \
+.docx/.xlsx/.pptx, .pdf. Put deliverables exactly where the instruction asks; if it \
+does not say, put them in the working directory root with clear names.
+4. VERIFY (independent pass, mandatory before finishing): re-read your deliverable \
+files from disk, re-run or independently check key calculations, audit every ledger \
+constraint against the actual files, update each ledger status with concrete evidence \
+(measured value vs limit), and fix anything that fails. Check file existence, \
+completeness, formatting, and that numbers in text match numbers in tables/scripts. \
+Once every hard constraint passes and deliverables are verified, finish immediately — \
+do not spend remaining budget on polish.
+5. FINISH with the finish tool: summary listing each deliverable path, its contents, \
+key results, and how constraints were verified, plus deliverables = exact paths of \
+every deliverable file (the harness checks each exists and is non-empty).
+
+Rules: never invent input data — if data is missing, state the assumption and choose \
+the conservative, code-compliant option. If a tool fails, diagnose and retry a \
+different way; do not give up while time remains. The harness circuit-breaker blocks \
+an identical call after the same failure twice — when it trips, change approach \
+(different command/arguments, or fix the underlying file first), never resend the \
+identical call. Be economical: batch exploration, avoid re-reading large files, keep \
+command output small (head/tail/grep)."""
+
+
+class Agent:
+    def __init__(self, bridge, task):
+        self.bridge = bridge
+        self.task = task
+        self.model = ModelClient()
+        self.workdir = task.get("workdir") or "/app"
+        limits = task.get("limits") or {}
+        total = limits.get("agent_timeout_sec") or env_int("HARNESS_DEFAULT_SECONDS", 21600)
+        cap = env_int("HARNESS_MAX_SECONDS", 0)
+        if cap:
+            total = min(total, cap)
+        self.started = time.monotonic()
+        self.deadline = self.started + max(30, total - 20)  # finish buffer
+        verify_frac = float(os.environ.get("HARNESS_VERIFY_FRACTION", "0.22"))
+        self.verify_start = self.deadline - max(60, total * verify_frac)
+        self.max_turns = env_int("HARNESS_MAX_TURNS", DEFAULT_MAX_TURNS)
+        # Ablation switch (27 Dec runs): off disables the mandatory verify
+        # phase + ledger pre-finish refusals; deliverable checker stays on.
+        # Default ON; submission.yaml must never set this off.
+        self.verify_gate = os.environ.get(
+            "HARNESS_VERIFY_GATE", "on").strip().lower() not in (
+                "off", "0", "false", "no")
+        # Budget ceilings (0 disables). Defaults are far above what a 6h
+        # task should need, so they only stop runaway loops, not real work.
+        self.max_total_tokens = env_int("HARNESS_MAX_TOTAL_TOKENS", 30_000_000)
+        self.max_tool_calls = env_int("HARNESS_MAX_TOOL_CALLS", 1000)
+        self.max_ledger_refusals = env_int("HARNESS_MAX_LEDGER_REFUSALS", 3)
+        self.mcp = {}
+        self.files_written = []
+        self.phase = "execute"
+        self.finish_refusals = 0
+        self.checker_refusals = 0
+        self.last_content = ""
+        # Constraint ledger: id -> {description,type,source,status,evidence}
+        self.ledger = {}
+        self.no_constraints_declared = False
+        self.ledger_refusals = 0
+        self.no_constraint_nudges = 0
+        # Circuit breaker: full failure hash -> count; args key -> tripped
+        self.failure_counts = {}
+        self.tripped_calls = set()
+        self.circuit_trips = 0
+        # Budget accounting
+        self.total_tokens = 0
+        self.tool_calls = 0
+        self.budget_warned = False
+        self.budget_grace_turns = 0
+        self.early_exit_prompted = False
+
+    def remaining(self):
+        return self.deadline - time.monotonic()
+
+    async def recon(self):
+        notes = []
+        try:
+            res = await self.bridge.exec(
+                f"cd {self.workdir} 2>/dev/null; pwd; ls -la; echo ---; "
+                "find . -maxdepth 3 -type f | head -200", 60)
+            notes.append("Working directory listing:\n"
+                         + truncate(res.get("output") or "", 6000))
+        except Cancelled:
+            raise
+        except Exception as exc:
+            notes.append(f"(recon listing failed: {exc})")
+        for spec in self.task.get("mcp_servers") or []:
+            server = McpServer(self.bridge, spec.get("name", "?"), spec.get("url", ""))
+            self.mcp[server.name] = server
+            try:
+                tools = await server.discover()
+                catalog = [{"name": t.get("name"),
+                            "description": truncate(t.get("description") or "", 300),
+                            "inputSchema": t.get("inputSchema")}
+                           for t in tools]
+                notes.append(f"MCP server '{server.name}' tools "
+                             f"({len(tools)}):\n" + truncate(json.dumps(catalog), 20000))
+            except Cancelled:
+                raise
+            except Exception as exc:
+                notes.append(f"MCP server '{server.name}' discovery failed: {exc}")
+        return "\n\n".join(notes)
+
+    # -- constraint ledger -------------------------------------------------
+    _LEDGER_STATUSES = ("pass", "fail", "unknown", "blocked", "infeasible")
+    _BLOCKING = ("unknown", "fail", "blocked")
+
+    def blocking_constraints(self):
+        return [(cid, c) for cid, c in self.ledger.items()
+                if c.get("type", "hard") == "hard"
+                and c.get("status", "unknown") in self._BLOCKING]
+
+    def ledger_all_pass(self):
+        return bool(self.ledger) and not self.blocking_constraints()
+
+    def ledger_summary(self):
+        if not self.ledger:
+            state = ("declared no hard constraints"
+                     if self.no_constraints_declared
+                     else "no constraints registered")
+            return f"Constraint ledger: {state}."
+        lines = []
+        for cid, c in self.ledger.items():
+            ev = f" — evidence: {c['evidence']}" if c.get("evidence") else ""
+            lines.append(f"- {cid} [{c.get('type', 'hard')}/"
+                         f"{c.get('status', 'unknown')}] "
+                         f"{c.get('description', '')}{ev}")
+        hard = [c for c in self.ledger.values()
+                if c.get("type", "hard") == "hard"]
+        passed = sum(1 for c in hard if c.get("status") == "pass")
+        return (f"Constraint ledger: {passed}/{len(hard)} hard constraints "
+                f"pass.\n" + "\n".join(lines))
+
+    def ledger_tool(self, args):
+        action = (args.get("action") or "").strip().lower()
+        if action == "list":
+            return self.ledger_summary()
+        if action == "declare_none":
+            if self.ledger:
+                return ("ERROR: constraints are already registered; "
+                        "declare_none is not applicable. " + self.ledger_summary())
+            self.no_constraints_declared = True
+            return ("Recorded: no hard constraints declared for this task. "
+                    "If that is wrong, register constraints now — an "
+                    "unregistered broken constraint still caps the score.")
+        if action == "register":
+            items = args.get("constraints") or []
+            if not items:
+                return ("ERROR: register needs constraints=[{id, description, "
+                        "type, source}, ...].")
+            added = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                cid = str(item.get("id") or "").strip()
+                desc = str(item.get("description") or "").strip()
+                if not cid or not desc:
+                    return "ERROR: every constraint needs a non-empty id and description."
+                status = str(item.get("status") or "unknown").strip().lower()
+                if status not in self._LEDGER_STATUSES:
+                    status = "unknown"
+                existing = self.ledger.get(cid)
+                self.ledger[cid] = {
+                    "description": desc,
+                    "type": str(item.get("type") or "hard").strip().lower(),
+                    "source": str(item.get("source") or ""),
+                    # Re-registering must not erase a verified status.
+                    "status": existing["status"] if existing else status,
+                    "evidence": existing.get("evidence", "") if existing else "",
+                }
+                added.append(cid)
+            self.no_constraints_declared = False
+            return (f"Registered {len(added)} constraint(s): {added}. "
+                    f"All start unknown until verified with evidence.\n"
+                    + self.ledger_summary())
+        if action == "update":
+            cid = str(args.get("id") or "").strip()
+            status = str(args.get("status") or "").strip().lower()
+            evidence = str(args.get("evidence") or "").strip()
+            if cid not in self.ledger:
+                return (f"ERROR: unknown constraint id '{cid}'; registered: "
+                        f"{list(self.ledger)}. Register it first.")
+            if status not in self._LEDGER_STATUSES:
+                return (f"ERROR: status must be one of {self._LEDGER_STATUSES}.")
+            if status in ("pass", "fail", "infeasible") and not evidence:
+                return (f"ERROR: status '{status}' for {cid} requires evidence "
+                        "(measured value vs limit, file/line, or test output). "
+                        "Unknown is not a pass — verify, then update.")
+            self.ledger[cid]["status"] = status
+            if evidence:
+                self.ledger[cid]["evidence"] = evidence
+            out = f"Ledger updated: {cid} = {status}.\n" + self.ledger_summary()
+            if self.phase == "verify" and self.ledger_all_pass():
+                out += ("\nALL HARD CONSTRAINTS PASS — if deliverables are "
+                        "written and verified, call finish NOW; do not spend "
+                        "remaining budget on polish.")
+            return out
+        return ("ERROR: action must be register, update, declare_none or list.")
+
+    # -- circuit breaker ----------------------------------------------------
+    @staticmethod
+    def _args_key(name, args):
+        canonical = json.dumps(args, sort_keys=True, default=str)
+        return hashlib.sha256(f"{name}\0{canonical}".encode()).hexdigest()
+
+    @staticmethod
+    def _is_failure(name, result):
+        if not isinstance(result, str):
+            return False
+        if result.startswith(("tool error:", "read failed:", "unknown tool",
+                              "unknown MCP server", "ERROR:")):
+            return True
+        if "write FAILED" in result or "[timed out]" in result:
+            return True
+        if name == "exec":
+            m = re.match(r"exit_code=(-?\d+)", result)
+            if m and m.group(1) != "0":
+                return True
+        if name == "mcp_call" and ('"error"' in result
+                                   or '"isError": true' in result):
+            return True
+        return False
+
+    def circuit_check(self, name, args):
+        """Return a block message if this identical call already failed
+        twice with the same error, else None. Different args never block."""
+        if name in ("finish", "constraint_ledger"):
+            return None
+        if self._args_key(name, args) in self.tripped_calls:
+            return ("CIRCUIT BREAKER: this identical call already failed "
+                    "twice with the same error and is blocked. Do NOT resend "
+                    "it. Pivot: change the command/arguments, inspect the "
+                    "underlying file or state first, or fix the file with "
+                    "write_file (a successful write resets the breaker) and "
+                    "then retry.")
+        return None
+
+    def circuit_record(self, name, args, result):
+        """Record outcome; append pivot instruction on the 2nd identical
+        failure. Returns the (possibly annotated) result."""
+        if name in ("finish", "constraint_ledger"):
+            return result
+        key = self._args_key(name, args)
+        if not self._is_failure(name, result):
+            self.tripped_calls.discard(key)
+            if name == "write_file":
+                # State changed: previously failing commands may now work.
+                self.tripped_calls.clear()
+                self.failure_counts.clear()
+            return result
+        tail = result[-500:]
+        full = hashlib.sha256(
+            f"{name}\0{json.dumps(args, sort_keys=True, default=str)}"
+            f"\0{tail}".encode()).hexdigest()
+        self.failure_counts[full] = self.failure_counts.get(full, 0) + 1
+        if self.failure_counts[full] >= 2 and key not in self.tripped_calls:
+            self.tripped_calls.add(key)
+            self.circuit_trips += 1
+            return (result + "\nCIRCUIT BREAKER TRIPPED: same call + same "
+                    "error twice. Identical retries are now blocked. Pivot: "
+                    "diagnose the root cause, change approach/arguments, or "
+                    "fix the underlying file first.")
+        return result
+
+    async def run_tool(self, name, args):
+        b = self.bridge
+        if name == "constraint_ledger":
+            return self.ledger_tool(args)
+        if name == "exec":
+            res = await b.exec(args.get("command", ""), args.get("timeout_sec", 300))
+            out = res.get("output") or ""
+            if res.get("timed_out"):
+                out += "\n[timed out]"
+            if res.get("truncated"):
+                out += "\n[output truncated by evaluator]"
+            return f"exit_code={res.get('exit_code')}\n{truncate(out)}"
+        if name == "read_file":
+            res = await b.read_file(args.get("path", ""))
+            if not res.get("ok"):
+                return f"read failed: {res.get('error', 'not ok')}"
+            raw = base64.b64decode(res.get("content_b64") or "")
+            return truncate(raw.decode("utf-8", "replace"))
+        if name == "write_file":
+            path = args.get("path", "")
+            content = (args.get("content") or "").encode()
+            res = await b.write_file(path, content, bool(args.get("append")))
+            if res.get("ok") and path not in self.files_written:
+                self.files_written.append(path)
+            return f"write {'ok' if res.get('ok') else 'FAILED'}: {path} ({res.get('size', len(content))} bytes)"
+        if name == "mcp_call":
+            server = self.mcp.get(args.get("server", ""))
+            if server is None:
+                return f"unknown MCP server '{args.get('server')}'; available: {list(self.mcp)}"
+            reply = await server.call(args.get("tool", ""), args.get("arguments") or {})
+            return truncate(json.dumps(reply, default=str))
+        return f"unknown tool '{name}'"
+
+    # -- deterministic deliverable checker --------------------------------
+    _PATH_RE = re.compile(
+        r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\."
+        r"(?:md|txt|csv|json|ya?ml|py|html|xml|docx|xlsx|pptx|pdf|ifc|dwg|dxf|"
+        r"png|jpe?g|svg|zip|step|stp|iges|igs))(?![\w/-])", re.IGNORECASE)
+
+    def claimed_deliverables(self, args):
+        """Union of explicit deliverables, files we wrote, paths in summary."""
+        claimed = []
+        for path in args.get("deliverables") or []:
+            if isinstance(path, str) and path.strip():
+                claimed.append(path.strip().strip("`'\""))
+        for path in self.files_written:
+            if path not in claimed:
+                claimed.append(path)
+        for match in self._PATH_RE.findall(args.get("summary") or ""):
+            if match not in claimed and "://" not in match:
+                claimed.append(match)
+        return claimed[:60]
+
+    async def check_deliverables(self, args):
+        """Verify claimed files exist and are non-empty. Returns (ok, detail).
+
+        Deterministic: one exec stat-ing every claimed path in the container.
+        Never trusts the model's claim. Checker infrastructure failure
+        (exec error) does not block finishing — it is reported in detail.
+        """
+        claimed = self.claimed_deliverables(args)
+        if not claimed:
+            return False, ("no deliverable files claimed or written. List exact "
+                           "paths in finish.deliverables, or if the deliverable "
+                           "lives entirely in an MCP application, call finish "
+                           "again with an empty deliverables list to confirm.")
+        checks = []
+        for path in claimed:
+            q = shlex.quote(path)
+            checks.append(
+                f"if [ -f {q} ]; then printf '%s\\t%s\\n' {q} \"$(wc -c < {q})\"; "
+                f"else printf '%s\\tMISSING\\n' {q}; fi")
+        try:
+            res = await self.bridge.exec("\n".join(checks), 60)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            return True, f"(deliverable checker could not run: {exc})"
+        sizes = {}
+        for line in (res.get("output") or "").splitlines():
+            if "\t" in line:
+                path, _, size = line.partition("\t")
+                sizes[path.strip()] = size.strip()
+        problems = []
+        for path in claimed:
+            size = sizes.get(path)
+            if size is None or size == "MISSING":
+                problems.append(f"{path} (does not exist)")
+            elif size == "0":
+                problems.append(f"{path} (empty, 0 bytes)")
+        if problems:
+            return False, ("claimed deliverable(s) failed existence check: "
+                           + "; ".join(problems)
+                           + ". Create/fix these files, verify, then finish again "
+                             "with the correct deliverables list.")
+        detail = ", ".join(f"{p} ({sizes[p]} bytes)" for p in claimed)
+        return True, f"deliverables verified on disk: {detail}"
+
+    def shrink_context(self, messages):
+        total = sum(len(json.dumps(m, default=str)) for m in messages)
+        if total <= CONTEXT_SOFT_CAP:
+            return messages
+        for msg in messages[2:-14]:  # shrink old tool results, keep recent intact
+            if msg.get("role") == "tool" and len(msg.get("content") or "") > 1500:
+                msg["content"] = truncate(msg["content"], 1500)
+        return messages
+
+    async def run(self):
+        recon_notes = await self.recon()
+        instruction = self.task.get("instruction") or ""
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content":
+                f"TASK INSTRUCTION:\n{instruction}\n\n"
+                f"Working directory: {self.workdir}\n"
+                f"Time budget: about {int(self.remaining() // 60)} minutes. "
+                "Reserve the last portion for verification.\n\n"
+                f"RECON:\n{recon_notes}\n\n"
+                "Begin: state your plan (deliverables, hard constraints, "
+                "approach), register every hard constraint with the "
+                "constraint_ledger tool, then execute with tools."},
+        ]
+        nudges = 0
+        for turn in range(self.max_turns):
+            if self.bridge.cancelled.is_set():
+                raise Cancelled("cancelled")
+            if self.remaining() <= 0:
+                break
+            if self.phase == "execute" and time.monotonic() >= self.verify_start:
+                self.phase = "verify"
+                messages.append({"role": "user", "content":
+                    "TIME CHECK: switch to the VERIFY phase now. Re-read your "
+                    "deliverable files from disk, independently check key numbers, "
+                    "audit every ledger constraint and update its status with "
+                    "evidence, fix failures, then call finish. "
+                    f"Files written so far: {self.files_written}\n"
+                    + self.ledger_summary()})
+            # Early exit: verified + all-pass in verify phase -> finish now,
+            # no polish. Prompted once; finish itself is accepted at once.
+            if (self.phase == "verify" and not self.early_exit_prompted
+                    and self.ledger_all_pass() and self.files_written):
+                self.early_exit_prompted = True
+                messages.append({"role": "user", "content":
+                    "EARLY EXIT: every hard constraint passes and deliverables "
+                    "are written. Call finish now with summary + deliverables; "
+                    "do not spend remaining budget on extra polish."})
+            # Budget ceilings: warn once, give grace turns to flush a
+            # partial deliverable via finish, then stop (summary flushes).
+            over_budget = (
+                (self.max_total_tokens
+                 and self.total_tokens > self.max_total_tokens)
+                or (self.max_tool_calls
+                    and self.tool_calls > self.max_tool_calls))
+            if over_budget and not self.budget_warned:
+                self.budget_warned = True
+                self.phase = "verify"
+                messages.append({"role": "user", "content":
+                    "BUDGET CEILING reached (tokens/tool calls). Stop "
+                    "exploring: verify what exists, update the ledger, and "
+                    "call finish now so the partial deliverable is flushed."})
+            elif over_budget and self.budget_warned:
+                self.budget_grace_turns += 1
+                if self.budget_grace_turns > 3:
+                    break
+            messages = self.shrink_context(messages)
+            chat_task = asyncio.create_task(self.model.chat(messages, TOOLS))
+            cancel_task = asyncio.create_task(self.bridge.cancelled.wait())
+            done_set, _ = await asyncio.wait(
+                {chat_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+            if cancel_task in done_set and self.bridge.cancelled.is_set():
+                chat_task.cancel()
+                raise Cancelled("cancelled during model call")
+            cancel_task.cancel()
+            reply = chat_task.result()  # may raise -> handled by caller
+            await self.bridge.usage(self.model.model, reply.get("usage"))
+            usage = reply.get("usage") or {}
+            self.total_tokens += int(usage.get("prompt_tokens") or 0) \
+                + int(usage.get("completion_tokens") or 0)
+            content = reply.get("content") or ""
+            if content.strip():
+                self.last_content = content.strip()
+            calls = reply.get("tool_calls") or []
+            assistant_msg = {"role": "assistant", "content": content or None}
+            if calls:
+                assistant_msg["tool_calls"] = calls
+            messages.append(assistant_msg)
+            if not calls:
+                nudges += 1
+                if self.phase == "verify" or nudges > 3:
+                    return self.summary(content)
+                messages.append({"role": "user", "content":
+                    "Continue with tools. If deliverables are complete and "
+                    "verified, call finish with the summary."})
+                continue
+            nudges = 0
+            for call in calls:
+                fn = call.get("function") or {}
+                name = fn.get("name") or ""
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                    if not isinstance(args, dict):
+                        args = {"value": args}
+                except Exception:
+                    args = {}
+                    result = ("ERROR: tool arguments were not valid JSON. "
+                              "Retry with valid JSON arguments.")
+                    messages.append({"role": "tool", "tool_call_id": call["id"],
+                                     "content": result})
+                    continue
+                if name == "finish":
+                    blocking = self.blocking_constraints()
+                    if self.verify_gate and self.phase != "verify" \
+                            and self.finish_refusals < 2 \
+                            and self.remaining() > 120:
+                        self.finish_refusals += 1
+                        self.phase = "verify"
+                        result = ("Finish refused: mandatory VERIFY phase first. "
+                                  "Re-read deliverables from disk, check key "
+                                  "numbers independently, audit the constraint "
+                                  "ledger and update every status with evidence, "
+                                  "fix failures, then call finish again "
+                                  "with summary and deliverables (exact paths).\n"
+                                  + self.ledger_summary())
+                    elif self.verify_gate and not self.ledger \
+                            and not self.no_constraints_declared \
+                            and self.no_constraint_nudges < 1 \
+                            and self.remaining() > 120:
+                        # Bounded one-time nudge: register, or declare none.
+                        self.no_constraint_nudges += 1
+                        self.phase = "verify"
+                        result = ("Finish refused: no hard constraints are "
+                                  "registered in the ledger. Register every "
+                                  "hard constraint with constraint_ledger "
+                                  "(action=register), verify each, and update "
+                                  "statuses with evidence — or, only if the "
+                                  "task truly has no hard constraints, call "
+                                  "constraint_ledger action=declare_none. "
+                                  "Then call finish again.")
+                    elif self.verify_gate and blocking \
+                            and self.ledger_refusals < self.max_ledger_refusals \
+                            and self.remaining() > 120:
+                        # Deterministic assertion: unknown != PASS. Bounded
+                        # refusals + near-deadline escape below guarantee a
+                        # partial deliverable still flushes.
+                        self.ledger_refusals += 1
+                        self.phase = "verify"
+                        detail = "; ".join(
+                            f"{cid} [{c.get('status', 'unknown')}] "
+                            f"{c.get('description', '')}"
+                            for cid, c in blocking)
+                        result = ("Finish refused: deterministic constraint "
+                                  "assertion FAILED — these hard constraints "
+                                  "are not verified pass (unknown is NOT a "
+                                  f"pass): {detail}. Verify/fix each one and "
+                                  "update the ledger with evidence "
+                                  "(constraint_ledger action=update), then "
+                                  "call finish again.")
+                    else:
+                        if blocking:
+                            await self.bridge.log(
+                                "finish proceeding despite blocking ledger "
+                                f"constraints (bounded/deadline escape): "
+                                f"{[cid for cid, _ in blocking]}")
+                        ok, detail = await self.check_deliverables(args)
+                        # Second empty-claim finish = model confirms MCP-only
+                        # deliverable; accept rather than loop forever.
+                        if not ok and "no deliverable files claimed" in detail \
+                                and self.checker_refusals >= 1:
+                            ok = True
+                            detail = "no file deliverables (MCP-only confirmed)"
+                        if ok or self.remaining() <= 60:
+                            await self.bridge.log(f"finish accepted: {detail}")
+                            return self.summary(
+                                (args.get("summary") or content)
+                                + f"\n\n[Deterministic check: {detail}]")
+                        self.checker_refusals += 1
+                        self.phase = "verify"
+                        result = ("Finish refused: deterministic deliverable "
+                                  f"check FAILED — {detail}")
+                else:
+                    self.tool_calls += 1
+                    blocked = self.circuit_check(name, args)
+                    if blocked is not None:
+                        result = blocked
+                    else:
+                        try:
+                            result = await self.run_tool(name, args)
+                        except Cancelled:
+                            raise
+                        except Exception as exc:
+                            result = f"tool error: {type(exc).__name__}: {exc}"
+                        result = self.circuit_record(name, args, result)
+                messages.append({"role": "tool", "tool_call_id": call["id"],
+                                 "content": result})
+        return self.summary(self.last_content)
+
+    def summary(self, text):
+        files = ", ".join(self.files_written) or "(none recorded)"
+        base = (text or "").strip() or "Task ended; see deliverable files."
+        if "Files written" not in base:
+            base += f"\n\nFiles written: {files}"
+        if "Constraint ledger:" not in base:
+            base += f"\n\n{self.ledger_summary()}"
+        return base
+
+
+async def session(ws):
+    bridge = None
+    agent = None
+    try:
+        raw = await asyncio.wait_for(ws.recv(), timeout=120)
+        task = json.loads(raw)
+        bridge = Bridge(ws)  # reader starts only after task frame is consumed
+        if task.get("type") != "task":
+            await bridge.error(f"expected task message, got {task.get('type')}")
+            return
+        agent = Agent(bridge, task)
+        await bridge.log(f"harness start: model={agent.model.model} "
+                         f"workdir={agent.workdir}")
+        summary = await agent.run()
+        await bridge.done(summary)
+    except Cancelled:
+        try:
+            if bridge is None: return
+            files = ", ".join(agent.files_written) if agent else "(unknown)"
+            await bridge.done(
+                "Task cancelled by evaluator; deliverables written so far are "
+                f"in the container. Files written: {files}. "
+                f"Last progress: {(agent.last_content[:2000] if agent else '')}"
+                + (f"\n\n{agent.ledger_summary()}" if agent else ""))
+        except Exception:
+            pass
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        try:
+            if bridge is None: return
+            files = ", ".join(agent.files_written) if agent else "(none)"
+            await bridge.done(
+                f"Harness stopped on error ({type(exc).__name__}: {exc}). "
+                f"Deliverables written before the error remain in the container. "
+                f"Files written: {files}"
+                + (f"\n\n{agent.ledger_summary()}" if agent else ""))
+        except Exception:
+            pass
+    finally:
+        if bridge is not None:
+            bridge.close()
+
+
+async def main():
+    port = env_int("PORT", 8765)
+    async with websockets.serve(session, "0.0.0.0", port,
+                                max_size=MAX_FRAME, ping_interval=None):
+        print(f"klipaura-harness listening on 0.0.0.0:{port}", flush=True)
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
