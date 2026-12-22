@@ -8,7 +8,9 @@ offset the script. Honours streaming and non-streaming requests.
 Never for dev/eval runs.
 """
 import json
+import os
 import re
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -119,6 +121,8 @@ class MockModel(BaseHTTPRequestHandler):
             req = json.loads(raw or b"{}")
         except Exception:
             req = {}
+        delay=float(os.environ.get("MOCK_DELAY_SEC","0") or 0)
+        if delay: time.sleep(delay)
         name, args, content = next_call(req)
         call_id = f"call_{len(prior_tool_names(req.get('messages')))}"
         if req.get("stream"):
