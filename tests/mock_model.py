@@ -53,13 +53,34 @@ class MockModel(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+        raw = self.rfile.read(length)
+        try:
+            req = json.loads(raw or b"{}")
+        except Exception:
+            req = {}
         i = min(_counter[0], len(SCRIPT) - 1)
         _counter[0] += 1
         name, args, content = SCRIPT[i]
-        body = sse_tool_call(f"call_{i}", name, args, content).encode()
+        if req.get("stream"):
+            body = sse_tool_call(f"call_{i}", name, args, content).encode()
+            ctype = "text/event-stream"
+        else:
+            # Kit model probe expects plain JSON when not streaming.
+            body = json.dumps({
+                "id": "chatcmpl-mock", "object": "chat.completion",
+                "model": req.get("model", "mock"),
+                "choices": [{"index": 0, "finish_reason": "tool_calls",
+                             "message": {"role": "assistant", "content": content,
+                                         "tool_calls": [{
+                                             "id": f"call_{i}", "type": "function",
+                                             "function": {
+                                                 "name": name,
+                                                 "arguments": json.dumps(args)}}]}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }).encode()
+            ctype = "application/json"
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
