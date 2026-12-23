@@ -31,9 +31,14 @@ import httpx
 import websockets
 
 MAX_FRAME = 16 * 2**20
-TOOL_RESULT_CAP = 6_000          # chars returned to the model per tool call
-CONTEXT_SOFT_CAP = 100_000        # chars before old tool results are shrunk
-DEFAULT_MAX_TURNS = 130
+# v9 token diet: Go 5h limit exhausted at 2.5-3.7M input tokens/task.
+# Input burn ~= turns x resent context, so cut both factors: context
+# 100k->55k chars, tool results 6k->3.5k, turns 130->85, token cap
+# 3.5M->1.8M. Production gates (v8) unchanged: draft-first still wins.
+TOOL_RESULT_CAP = 3_500           # chars returned to the model per tool call
+CONTEXT_SOFT_CAP = 55_000         # chars before old tool results are shrunk
+DEFAULT_MAX_TURNS = 85
+DEFAULT_MAX_TOTAL_TOKENS = 1_800_000
 
 
 def env_int(name, default):
@@ -513,7 +518,8 @@ class Agent:
                 "off", "0", "false", "no")
         # Budget ceilings (0 disables). Defaults are far above what a 6h
         # task should need, so they only stop runaway loops, not real work.
-        self.max_total_tokens = env_int("HARNESS_MAX_TOTAL_TOKENS", 3_500_000)
+        self.max_total_tokens = env_int("HARNESS_MAX_TOTAL_TOKENS",
+                                        DEFAULT_MAX_TOTAL_TOKENS)
         self.max_tool_calls = env_int("HARNESS_MAX_TOOL_CALLS", 400)
         self.max_ledger_refusals = env_int("HARNESS_MAX_LEDGER_REFUSALS", 3)
         self.mcp = {}
@@ -589,9 +595,9 @@ class Agent:
         try:
             res = await self.bridge.exec(
                 f"cd {self.workdir} 2>/dev/null; pwd; ls -la; echo ---; "
-                "find . -maxdepth 3 -type f | head -200", 60)
+                "find . -maxdepth 3 -type f | head -80", 60)
             notes.append("Working directory listing:\n"
-                         + truncate(res.get("output") or "", 6000))
+                         + truncate(res.get("output") or "", 2_500))
         except Cancelled:
             raise
         except Exception as exc:
@@ -601,12 +607,27 @@ class Agent:
             self.mcp[server.name] = server
             try:
                 tools = await server.discover()
-                catalog = [{"name": t.get("name"),
-                            "description": truncate(t.get("description") or "", 300),
-                            "inputSchema": t.get("inputSchema")}
-                           for t in tools]
+                # Compact catalog (v9): arg names/types/required/enum only,
+                # not full JSON schemas — schemas were up to 20k chars of
+                # recon resent every turn.
+                catalog = []
+                for t in tools:
+                    schema = t.get("inputSchema") or {}
+                    props = schema.get("properties") or {}
+                    args = {}
+                    for pname, pspec in props.items():
+                        pspec = pspec if isinstance(pspec, dict) else {}
+                        entry = pspec.get("type") or "any"
+                        if pspec.get("enum"):
+                            entry += f" enum={pspec['enum'][:8]}"
+                        args[pname] = entry
+                    catalog.append({
+                        "name": t.get("name"),
+                        "description": truncate(t.get("description") or "", 160),
+                        "args": args,
+                        "required": schema.get("required") or []})
                 notes.append(f"MCP server '{server.name}' tools "
-                             f"({len(tools)}):\n" + truncate(json.dumps(catalog), 20000))
+                             f"({len(tools)}):\n" + truncate(json.dumps(catalog), 6_000))
             except Cancelled:
                 raise
             except Exception as exc:
@@ -901,30 +922,65 @@ class Agent:
         return True, f"deliverables verified on disk: {detail}"
 
     def shrink_context(self, messages):
-        """Keep system + instruction/plan + ledger-bearing messages and the
-        latest tool results; crush old tool outputs and long assistant
-        monologues so input tokens cannot balloon turn over turn."""
+        """v9 aggressive shrink: keep system + instruction + plan + latest
+        ledger summary + last 12 messages full; older tool results become
+        one-line summaries, older assistant/directive text is truncated.
+        Resent context is the dominant input-token cost, so old detail
+        must not ride along for 85 turns. Idempotent: already-shrunk
+        messages are left alone (stable prefix also helps prompt cache)."""
         def total():
             return sum(len(json.dumps(m, default=str)) for m in messages)
         if total() <= CONTEXT_SOFT_CAP:
             return messages
-        for msg in messages[2:-8]:  # keep last 8 messages intact
-            content = msg.get("content") or ""
-            if not isinstance(content, str):
+        n = len(messages)
+        protected = {0, 1} | set(range(max(0, n - 12), n))
+        # Latest ledger summary and the first plan-bearing assistant
+        # message stay verbatim wherever they sit.
+        for i in range(n - 1, -1, -1):
+            c = messages[i].get("content") or ""
+            if isinstance(c, str) and "Constraint ledger:" in c:
+                protected.add(i)
+                break
+        for i, msg in enumerate(messages):
+            c = msg.get("content") or ""
+            if (msg.get("role") == "assistant" and isinstance(c, str)
+                    and c.lstrip().lower().startswith("plan")):
+                protected.add(i)
+                break
+
+        def one_line(content, cap=160):
+            first = next((ln.strip() for ln in content.splitlines()
+                          if ln.strip()), "")
+            return (f"{first[:cap]} "
+                    f"[shrunk {len(content)} chars; re-run/read if needed]")
+
+        for i, msg in enumerate(messages):
+            if i in protected:
                 continue
-            if msg.get("role") == "tool" and len(content) > 600:
-                # Preserve ledger summaries verbatim; crush the rest.
-                if "Constraint ledger:" not in content:
-                    msg["content"] = truncate(content, 600)
-            elif msg.get("role") == "assistant" and len(content) > 800:
-                msg["content"] = truncate(content, 800)
-        if total() > CONTEXT_SOFT_CAP:  # second, harder pass
-            for msg in messages[2:-4]:
+            content = msg.get("content") or ""
+            if not isinstance(content, str) or "[shrunk " in content:
+                continue
+            if msg.get("role") == "tool" and len(content) > 200:
+                msg["content"] = one_line(content)
+            elif len(content) > 300:
+                msg["content"] = truncate(content, 300)
+        if total() > CONTEXT_SOFT_CAP:
+            # Harder pass: shrink tool results in the last-12 window too
+            # (except the freshest 4) and trim recon inside instruction.
+            for i in range(max(2, n - 12), max(2, n - 4)):
+                msg = messages[i]
                 content = msg.get("content") or ""
                 if (msg.get("role") == "tool" and isinstance(content, str)
-                        and len(content) > 300
+                        and len(content) > 1_200
                         and "Constraint ledger:" not in content):
-                    msg["content"] = truncate(content, 300)
+                    msg["content"] = truncate(content, 1_200)
+            if total() > CONTEXT_SOFT_CAP and n > 1:
+                c = messages[1].get("content") or ""
+                if isinstance(c, str) and "\nRECON:\n" in c:
+                    head, _, recon = c.partition("\nRECON:\n")
+                    if len(recon) > 2_000:
+                        messages[1]["content"] = (
+                            head + "\nRECON:\n" + truncate(recon, 2_000))
         return messages
 
     # -- v5 deliverable parsing / skeleton / production gate -------------

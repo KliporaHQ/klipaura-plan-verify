@@ -960,6 +960,50 @@ async def main():
     finally:
         proc.terminate(); model.shutdown()
 
+    # ---- Test 15: v9 token diet constants + aggressive shrink (unit) ----
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "serve_v9", os.path.join(HARNESS_DIR, "serve.py"))
+    serve = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(serve)
+    if (serve.TOOL_RESULT_CAP, serve.CONTEXT_SOFT_CAP,
+            serve.DEFAULT_MAX_TURNS,
+            serve.DEFAULT_MAX_TOTAL_TOKENS) != (3_500, 55_000, 85, 1_800_000):
+        failures.append("test15 v9 caps wrong")
+    msgs = [
+        {"role": "system", "content": "SYS " + "s" * 500},
+        {"role": "user", "content": "TASK do it\nRECON:\n" + "r" * 9_000},
+        {"role": "assistant", "content": "Plan: deliverables output/a.md; "
+                                         "constraints C1. " + "p" * 400},
+        {"role": "tool", "tool_call_id": "t0",
+         "content": "Constraint ledger: C1 hard unknown\n" + "L" * 1_000},
+    ]
+    for i in range(30):
+        msgs.append({"role": "assistant", "content": f"step {i} " + "a" * 900})
+        msgs.append({"role": "tool", "tool_call_id": f"t{i+1}",
+                     "content": f"exit_code=0\noutput {i}\n" + "x" * 3_400})
+    before = sum(len(json.dumps(m)) for m in msgs)
+    out = serve.Agent.shrink_context(object(), msgs)
+    after = sum(len(json.dumps(m)) for m in out)
+    print("TEST15 shrink:", before, "->", after)
+    if after > serve.CONTEXT_SOFT_CAP:
+        failures.append(f"test15 shrink above cap: {after}")
+    if "Plan: deliverables" not in out[2]["content"] or \
+            len(out[2]["content"]) < 400:
+        failures.append("test15 plan not preserved")
+    if "Constraint ledger: C1" not in out[3]["content"] or \
+            len(out[3]["content"]) < 1_000:
+        failures.append("test15 ledger not preserved")
+    if "[shrunk " not in out[5]["content"] or "\n" in out[5]["content"]:
+        failures.append("test15 old tool result not one-line summary")
+    if len(out[-1]["content"]) < 3_400:
+        failures.append("test15 last-12 message not kept full")
+    # Idempotent: second shrink changes nothing.
+    snapshot = json.dumps(out)
+    serve.Agent.shrink_context(object(), out)
+    if json.dumps(out) != snapshot:
+        failures.append("test15 shrink not idempotent")
+
     if failures:
         print("SMOKE FAIL:", failures)
         sys.exit(1)
@@ -968,7 +1012,7 @@ async def main():
           "+ early-write enforcement + exec-write detection "
           "+ v5 skeleton/production gate + v6 auto-package/ledger block "
           "+ v7 opencode header/real-zip guard "
-          "+ v8 hard production deadlines")
+          "+ v8 hard production deadlines + v9 token diet shrink")
 
 
 if __name__ == "__main__":
