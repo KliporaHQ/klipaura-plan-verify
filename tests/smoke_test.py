@@ -19,6 +19,10 @@ Test 8 early-write: model that never writes gets directive at turn 8,
   exploration blocked at turn 14, then writes and finishes.
 Test 9 exec-write: deliverable created via exec (not write_file) must
   not trigger the early-write directive or block.
+Test 10 v5: /tmp helper scripts do not satisfy the early-write gate;
+  deterministic skeleton created (csv header + design_basis JSON stub);
+  production gate at turn 40 blocks reads/non-generating exec until
+  skeletons are filled.
 Test 7 ablation: HARNESS_VERIFY_GATE=off allows immediate finish (no
   verify/ledger refusal) while the deterministic checker still runs.
 """
@@ -79,6 +83,8 @@ SCRIPT_MCP = [
 ]
 
 SCRIPT_CHECKER = [
+    ("exec", {"command": "rm -f calc.xlsx"},
+     "Removing skeleton calc.xlsx (checker scenario)."),
     ("constraint_ledger", {"action": "declare_none"},
      "Plan: no hard constraints beyond producing the three files."),
     ("write_file", {"path": "report.md", "content": "# Report\nLoad 12 kN.\n"},
@@ -183,6 +189,43 @@ SCRIPT_EXEC_WRITE = (
         ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
                     "deliverables": ["report.md"]}, "Verified."),
     ]
+)
+
+SCRIPT_V5 = (
+    [("write_file", {"path": "/tmp/read_schedule.py",
+                     "content": "# helper reader\n"},
+      "Plan: read specs first with a helper script.")]
+    + [("write_file", {"path": f"/tmp/helper_{i}.py",
+                       "content": "# helper\n"},
+        f"Still exploring via helpers {i}.") for i in range(39)]
+    # turn 40: production gate must block this read
+    + [("read_file", {"path": "spec.txt"}, "Reading spec again."),
+       ("exec", {"command": "cat spec.txt"}, "Exec-reading spec."),
+       ("exec", {"command": "cat output/wire_schedule.csv "
+                            "output/design_basis.md"},
+        "Inspecting skeleton deliverables."),
+       ("write_file", {"path": "output/wire_schedule.csv",
+                       "content": "circuit_id,load_kw\nC1,12\n"},
+        "Filling wire schedule."),
+       ("write_file", {"path": "output/design_basis.md",
+                       "content": "# Design basis\nLoad 12 kW.\n\n"
+                                  "```json\n{\"load_kw\": 12}\n```\n"},
+        "Filling design basis."),
+       ("exec", {"command": "python3 -m zipfile -c output/submission.zip "
+                            "output/wire_schedule.csv "
+                            "output/design_basis.md"},
+        "Packaging submission.zip."),
+       ("constraint_ledger", {"action": "declare_none"},
+        "No hard constraints beyond the package."),
+       ("finish", {"summary": "Package output/submission.zip written.",
+                   "deliverables": ["output/submission.zip"]},
+        "Done early."),
+       ("read_file", {"path": "output/design_basis.md"},
+        "Verifying from disk."),
+       ("finish", {"summary": "Deliverable: output/submission.zip with "
+                             "wire_schedule.csv and design_basis.md.",
+                   "deliverables": ["output/submission.zip"]},
+        "Verified.")]
 )
 
 
@@ -382,7 +425,9 @@ async def main():
         print("TEST1 done:", done[0]["final_message"] if done else None)
         print("TEST1 usage frames:", len(usage))
         # last exec = deterministic deliverable checker
-        if requests != ["exec", "exec", "exec", "write_file", "read_file", "exec"]:
+        # recon + skeleton + 2 model execs + write + read + checker
+        if requests != ["exec", "exec", "exec", "exec", "write_file",
+                        "read_file", "exec"]:
             failures.append(f"test1 unexpected request sequence {requests}")
         if "12 kN" not in report:
             failures.append("test1 report.md missing calculation")
@@ -514,10 +559,10 @@ async def main():
             failures.append("test6 breaker trip message not sent to model")
         if "identical call already failed" not in bodies:
             failures.append("test6 blocked-retry message not sent to model")
-        # execs reaching evaluator: recon + 2 failing + 1 pivot + checker.
+        # execs: recon + skeleton + 2 failing + 1 pivot + checker.
         # The blocked 3rd identical call must NOT appear.
-        if requests.count("exec") != 5:
-            failures.append(f"test6 expected 5 execs (blocked call excluded), "
+        if requests.count("exec") != 6:
+            failures.append(f"test6 expected 6 execs (blocked call excluded), "
                             f"got {requests}")
         if not done or "deliverables verified on disk" not in done[0]["final_message"]:
             failures.append("test6 finish not accepted after pivot")
@@ -536,7 +581,7 @@ async def main():
         bodies = "\n".join(model_cls.bodies)
         print("TEST7 requests:", requests)
         print("TEST7 done:", done[0]["final_message"] if done else None)
-        if requests != ["exec", "write_file", "exec"]:
+        if requests != ["exec", "exec", "write_file", "exec"]:
             failures.append(f"test7 unexpected request sequence {requests} "
                             "(early finish or checker broken)")
         if "Finish refused" in bodies:
@@ -563,11 +608,10 @@ async def main():
             failures.append("test8 early-write directive not sent to model")
         if "EARLY-WRITE BLOCK" not in bodies:
             failures.append("test8 early-write tool block not sent to model")
-        # execs reaching evaluator: recon + turns 0-13 (14) + disk-write
-        # checks at directive/block (2) + checker = 18. The blocked
-        # turn-14 exec must NOT appear.
-        if requests.count("exec") != 18:
-            failures.append(f"test8 expected 18 execs (blocked excluded), "
+        # execs: recon + skeleton + turns 0-13 (14) + disk-write checks
+        # at directive/block (2) + checker = 19. Blocked turn-14 excluded.
+        if requests.count("exec") != 19:
+            failures.append(f"test8 expected 19 execs (blocked excluded), "
                             f"got {requests}")
         if "12 kN" not in report or not done:
             failures.append("test8 report/done incorrect after write")
@@ -602,12 +646,56 @@ async def main():
     finally:
         proc.terminate(); model.shutdown()
 
+    # ---- Test 10: v5 tmp helpers / skeleton / production gate ----
+    model, mport, model_cls = start_model(script=SCRIPT_V5)
+    proc = start_harness(mport, 18774)
+    await wait_ready(proc, 18774)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            open(os.path.join(workdir, "spec.txt"), "w").write("spec\n")
+            frames, requests = await run_evaluator(
+                18774, workdir,
+                instruction="Produce output/submission.zip containing "
+                            "wire_schedule.csv (columns: circuit_id, "
+                            "load_kw) and design_basis.md with a fenced "
+                            "json block.")
+            csv_final = open(os.path.join(
+                workdir, "output/wire_schedule.csv")).read()
+            zip_exists = os.path.isfile(os.path.join(
+                workdir, "output/submission.zip"))
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST10 requests:", requests)
+        print("TEST10 done:", done[0]["final_message"][:300] if done else None)
+        if "SKELETON deliverable placeholders" not in bodies:
+            failures.append("test10 skeleton note not sent to model")
+        if "circuit_id,load_kw" not in bodies:
+            failures.append("test10 skeleton csv header not created")
+        if "SKELETON placeholder" not in bodies:
+            failures.append("test10 design_basis JSON stub not created")
+        if "EARLY-WRITE DIRECTIVE" not in bodies:
+            failures.append("test10 /tmp helpers wrongly satisfied "
+                            "early-write gate (no directive)")
+        if "PRODUCTION DIRECTIVE" not in bodies:
+            failures.append("test10 production directive not sent")
+        if bodies.count("PRODUCTION BLOCK") < 2:
+            failures.append("test10 production gate did not block both "
+                            "read_file and non-generating exec")
+        if "C1,12" not in csv_final or not zip_exists:
+            failures.append("test10 deliverables not filled/packaged")
+        if not done or "deliverables verified on disk" \
+                not in done[0]["final_message"]:
+            failures.append("test10 finish not accepted after production")
+    finally:
+        proc.terminate(); model.shutdown()
+
     if failures:
         print("SMOKE FAIL:", failures)
         sys.exit(1)
     print("SMOKE PASS: happy path + verify gate + cancel + MCP + deterministic "
           "checker + constraint ledger + circuit breaker + ablation switch "
-          "+ early-write enforcement + exec-write detection")
+          "+ early-write enforcement + exec-write detection "
+          "+ v5 skeleton/production gate")
 
 
 if __name__ == "__main__":

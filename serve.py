@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """KLIPAURA agent harness for Physical-Engineering's Last Exam (protocol v1).
 
-Written from scratch against the documented wire protocol. Design (v4):
+Written from scratch against the documented wire protocol. Design (v5):
 recon -> plan (deliverables + hard constraints registered in a ledger)
 -> execute tool loop (circuit breaker on repeated identical failures)
 -> independent verify pass (ledger audit + fix loop) -> deterministic
@@ -452,7 +452,7 @@ do not spend remaining budget on polish.
 key results, and how constraints were verified, plus deliverables = exact paths of \
 every deliverable file (the harness checks each exists and is non-empty).
 
-HARD RULE — WRITE EARLY: create the deliverable skeleton files (exact paths from the instruction, structured placeholder content with headings/sections/tables) within the first 10 minutes and no later than turn 8, BEFORE deep exploration. Then write incrementally: after every calculation or design decision, immediately update the deliverable file on disk. A partial deliverable on disk beats a perfect plan in your head — only files are graded. Cap recon to essentials: batch reads, use head/tail/grep, never dump whole large files or directories repeatedly. The harness enforces this: no write by turn 8 triggers a directive, and from turn 14 exploration tools are blocked until the first write_file happens.
+HARD RULE — WRITE EARLY, PRODUCE DELIVERABLES: the harness pre-creates structured skeleton placeholders for deliverable files named in the instruction (never overwriting existing files). Skeletons are NOT production: you must fill/replace every one with real content. Only writes to deliverable locations count — output/ paths, workdir-root deliverable files, or exact paths named in the instruction, with deliverable extensions. Helper/read/search scripts and anything under /tmp NEVER count. Write incrementally after every calculation. Cap recon to essentials: batch reads, head/tail/grep. Enforcement: no deliverable write by turn 8 triggers a directive; from turn 14 exploration is blocked until a deliverable write; at 40% of the time budget or turn 40, if skeletons are still unchanged, a PRODUCTION gate blocks read_file/mcp_call and any exec not generating deliverables.
 
 Rules: never invent input data — if data is missing, state the assumption and choose \
 the conservative, code-compliant option. If a tool fails, diagnose and retry a \
@@ -525,6 +525,19 @@ class Agent:
         self.started_epoch = time.time()
         self.disk_write_seen = False
         self._disk_check_turn = -1
+        # v5: deliverable-location counting + deterministic skeleton +
+        # production gate. v4.1 was satisfied by /tmp helper scripts
+        # while zero deliverables were produced (27m, score 0.000).
+        self.instruction = task.get("instruction") or ""
+        self.total_seconds = total
+        self.named_paths, self.excluded_basenames = \
+            self.parse_deliverable_paths(self.instruction)
+        self.skeleton = {}          # path -> baseline sha256
+        self.skeleton_paths = []
+        self.deliverable_written = set()
+        self.production_active = False
+        self.production_directive_sent = False
+        self._production_check_turn = -10
 
     def remaining(self):
         return self.deadline - time.monotonic()
@@ -741,8 +754,14 @@ class Agent:
             path = args.get("path", "")
             content = (args.get("content") or "").encode()
             res = await b.write_file(path, content, bool(args.get("append")))
-            if res.get("ok"):
+            if res.get("ok") and self.is_deliverable_path(path) and \
+                    hashlib.sha256(content).hexdigest() != \
+                    self.skeleton.get(self._rel_path(path)):
+                # Only real deliverable production counts: /tmp files,
+                # helper scripts and unchanged skeleton placeholders
+                # never satisfy the early-write / production gates.
                 self.write_calls += 1
+                self.deliverable_written.add(self._rel_path(path))
                 if path not in self.files_written:
                     self.files_written.append(path)
             return f"write {'ok' if res.get('ok') else 'FAILED'}: {path} ({res.get('size', len(content))} bytes)"
@@ -770,8 +789,14 @@ class Agent:
             if path not in claimed:
                 claimed.append(path)
         for match in self._PATH_RE.findall(args.get("summary") or ""):
-            if match not in claimed and "://" not in match:
-                claimed.append(match)
+            if match in claimed or "://" in match:
+                continue
+            # Bare filename in summary that matches a claimed/written
+            # path in a directory is the same file, not a root copy.
+            if "/" not in match and any(
+                    c.rsplit("/", 1)[-1] == match for c in claimed):
+                continue
+            claimed.append(match)
         return claimed[:60]
 
     async def check_deliverables(self, args):
@@ -846,61 +871,313 @@ class Agent:
                     msg["content"] = truncate(content, 300)
         return messages
 
-    async def refresh_disk_writes(self):
-        """Detect deliverable files created via exec/MCP since task start.
+    # -- v5 deliverable parsing / skeleton / production gate -------------
+    _DELIV_EXTS = (".md", ".txt", ".csv", ".json", ".xlsx", ".docx",
+                   ".pptx", ".pdf", ".dxf", ".zip")
+    _FILE_RE = re.compile(
+        r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\."
+        r"(?:md|txt|csv|json|xlsx|docx|pptx|pdf|dxf|zip|py))(?![\w/-])",
+        re.IGNORECASE)
+    _HELPER_PY_RE = re.compile(
+        r"^(read|search|extract|parse|inspect|helper|fetch|load|scan)_"
+        r"|_helper\.py$", re.IGNORECASE)
 
-        Returns True if any non-empty file newer than task start exists
-        (caches/venvs excluded). On any failure returns False, preserving
-        the original write_file-only gate behaviour."""
+    def _rel_path(self, path):
+        path = (path or "").strip().strip("`'\"")
+        if path.startswith(self.workdir + "/"):
+            path = path[len(self.workdir) + 1:]
+        while path.startswith("./"):
+            path = path[2:]
+        return path
+
+    def parse_deliverable_paths(self, instruction):
+        """Named deliverable files from the instruction. Input/source
+        files and helper scripts are excluded; package (.zip) contents
+        are placed under the package directory (output/ by default)."""
+        found, excluded = [], set()
+        for m in self._FILE_RE.finditer(instruction or ""):
+            raw = m.group(1)
+            base = raw.rsplit("/", 1)[-1]
+            before = instruction[max(0, m.start() - 90):m.start()].lower()
+            is_input = (
+                base.lower().startswith(("input", "source_", "reference"))
+                or (any(w in before for w in
+                        ("read ", "input", "provided", "existing",
+                         "source", "reference"))
+                    and not any(w in before for w in
+                                ("produce", "create", "write", "output",
+                                 "deliverable", "submit", "generate"))))
+            if is_input or (base.lower().endswith(".py")
+                            and self._HELPER_PY_RE.search(base)):
+                excluded.add(base.lower())
+                continue
+            if raw not in found:
+                found.append(raw)
+        zips = [f for f in found if f.lower().endswith(".zip")]
+        paths = []
+        for raw in found:
+            if "/" in raw:
+                path = raw
+            elif raw in zips:
+                path = ("output/" + raw if "output/" in instruction
+                        else raw)
+            elif zips:
+                pkg_dir = zips[0].rsplit("/", 1)[0] if "/" in zips[0] \
+                    else "output"
+                path = f"{pkg_dir}/{raw}"
+            else:
+                path = raw
+            if path not in paths:
+                paths.append(path)
+        return paths[:12], excluded
+
+    def is_deliverable_path(self, path):
+        rel = self._rel_path(path)
+        if not rel or rel.startswith(("../", "/tmp/", "tmp/")):
+            return False
+        base = rel.rsplit("/", 1)[-1]
+        if base.lower() in self.excluded_basenames:
+            return False
+        if base.lower().endswith(".py"):
+            named = {p.rsplit("/", 1)[-1].lower() for p in self.named_paths}
+            if base.lower() not in named or self._HELPER_PY_RE.search(base):
+                return False
+        elif not base.lower().endswith(self._DELIV_EXTS):
+            return False
+        return (rel in self.named_paths or rel in self.skeleton_paths
+                or "/" not in rel or rel.startswith("output/"))
+
+    def _skeleton_content(self, path):
+        base = path.rsplit("/", 1)[-1]
+        ext = "." + base.rsplit(".", 1)[-1].lower() if "." in base else ""
+        if ext == ".zip":
+            return None  # valid empty zip, created by the skeleton script
+        if ext == ".csv":
+            m = re.search(r"columns?\s*(?:are|:|-)\s*"
+                          r"([A-Za-z][\w]*(?:\s*,\s*[A-Za-z][\w]*){1,20})",
+                          self.instruction)
+            header = (",".join(c.strip() for c in m.group(1).split(","))
+                      if m else "TODO_column_1,TODO_column_2")
+            return f"{header}\n# SKELETON - replace with real data rows\n"
+        if ext == ".json":
+            return json.dumps({"skeleton": True, "status": "TODO",
+                               "file": base}, indent=2) + "\n"
+        if ext == ".md":
+            body = (f"# {base}\n\nSKELETON placeholder created by the "
+                    "harness - replace every TODO with real engineering "
+                    "content.\n\n## Assumptions\nTODO\n\n"
+                    "## Calculations\nTODO\n\n## Results\nTODO\n\n"
+                    "## Verification\nTODO\n")
+            if "json" in self.instruction.lower() or \
+                    base.lower() == "design_basis.md":
+                body += ("\n```json\n" + json.dumps(
+                    {"skeleton": True, "status": "TODO"}, indent=2)
+                    + "\n```\n")
+            return body
+        if ext == ".py":
+            return f'"""SKELETON {base} - replace with real implementation."""\n'
+        if ext == ".txt":
+            return f"SKELETON {base} - replace with real content.\nTODO\n"
+        return (f"SKELETON placeholder for {base} - replace this file "
+                "with the real deliverable.\n")
+
+    async def create_skeleton(self):
+        """Deterministically create placeholder deliverables named in the
+        instruction, before the model loop. Never overwrites. Skeleton
+        placeholders do not count as production (baseline hashes kept)."""
+        if not self.named_paths:
+            return ""
+        payload = {}
+        for path in self.named_paths:
+            content = self._skeleton_content(path)
+            payload[path] = (None if content is None else
+                             base64.b64encode(content.encode()).decode())
+        script = (
+            "import base64,hashlib,json,os,zipfile\n"
+            f"payload=json.loads({json.dumps(json.dumps(payload))})\n"
+            "for path,b64 in payload.items():\n"
+            "    created=False\n"
+            "    if not os.path.exists(path):\n"
+            "        d=os.path.dirname(path)\n"
+            "        os.makedirs(d,exist_ok=True) if d else None\n"
+            "        if b64 is None:\n"
+            "            zipfile.ZipFile(path,'w').close()\n"
+            "        else:\n"
+            "            open(path,'xb').write(base64.b64decode(b64))\n"
+            "        created=True\n"
+            "    h=hashlib.sha256(open(path,'rb').read()).hexdigest()\n"
+            "    print(('CREATED' if created else 'EXISTS'),path,h)\n")
+        try:
+            res = await self.bridge.exec(
+                f"cd {shlex.quote(self.workdir)} 2>/dev/null; "
+                "python3 - <<'PYEOF'\n" + script + "PYEOF", 60)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            return f"(skeleton creation failed: {exc})"
+        for line in (res.get("output") or "").splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0] in ("CREATED", "EXISTS"):
+                self.skeleton[parts[1]] = parts[2]
+                if parts[1] not in self.skeleton_paths:
+                    self.skeleton_paths.append(parts[1])
+        if self.skeleton_paths:
+            await self.bridge.log(
+                f"skeleton created: {self.skeleton_paths}")
+            return ("SKELETON deliverable placeholders pre-created by the "
+                    f"harness: {self.skeleton_paths}. They are NOT "
+                    "production and do not satisfy any gate — fill/replace "
+                    "every one with real content (binary formats via exec "
+                    "scripts). Helper scripts and /tmp files never count.")
+        return ""
+
+    async def refresh_disk_writes(self):
+        """Detect changed deliverable files created via exec/MCP since
+        task start. /tmp files, helper scripts and unchanged skeleton
+        placeholders never count."""
         if self.write_calls or self.disk_write_seen:
             return True
         if self._disk_check_turn == self.current_turn:
             return self.disk_write_seen
         self._disk_check_turn = self.current_turn
+        script = (
+            "import hashlib,os\n"
+            f"start={self.started_epoch:.6f}\n"
+            "skip={'.git','.venv','node_modules','__pycache__'}\n"
+            "for root,dirs,files in os.walk('.'):\n"
+            "    dirs[:]=[d for d in dirs if d not in skip]\n"
+            "    if root.count(os.sep)>3: dirs[:]=[]\n"
+            "    for f in files:\n"
+            "        p=os.path.join(root,f)[2:]\n"
+            "        try:\n"
+            "            st=os.stat(p)\n"
+            "            if st.st_mtime>start and st.st_size>0:\n"
+            "                h=hashlib.sha256(open(p,'rb').read()).hexdigest()\n"
+            "                print(p,h)\n"
+            "        except Exception: pass\n")
         try:
             res = await self.bridge.exec(
-                f"cd {self.workdir} 2>/dev/null; "
-                f"find . -maxdepth 4 -type f "
-                f"-newermt '@{self.started_epoch:.6f}' "
-                "-not -path './.git/*' -not -path '*/__pycache__/*' "
-                "-not -path './.venv/*' -not -path './node_modules/*' "
-                "-not -name '*.pyc' -size +0c 2>/dev/null | head -50", 60)
-            found = [ln.strip()[2:] if ln.strip().startswith("./")
-                     else ln.strip()
-                     for ln in (res.get("output") or "").splitlines()
-                     if ln.strip()]
+                f"cd {shlex.quote(self.workdir)} 2>/dev/null; "
+                "python3 - <<'PYEOF'\n" + script + "PYEOF", 60)
         except Cancelled:
             raise
         except Exception:
             return False
+        found = []
+        for line in (res.get("output") or "").splitlines():
+            parts = line.rsplit(None, 1)
+            if len(parts) != 2:
+                continue
+            path, digest = parts
+            if (self.is_deliverable_path(path)
+                    and digest != self.skeleton.get(path)):
+                found.append(path)
         if found:
             self.disk_write_seen = True
             for path in found:
+                self.deliverable_written.add(path)
                 if path not in self.files_written:
                     self.files_written.append(path)
             await self.bridge.log(
-                f"early-write gate: disk writes detected {found[:10]}")
+                f"deliverable disk writes detected {found[:10]}")
         return self.disk_write_seen
 
     def early_write_block(self, name):
-        """From turn 14 with zero writes, block exploration tools until the
-        first write. Ledger/write/finish/cancel are never blocked."""
+        """From turn 14 with zero deliverable writes, block exploration
+        tools. Ledger/write/finish/cancel are never blocked."""
         if (name in ("exec", "read_file", "mcp_call")
                 and self.write_calls == 0 and not self.disk_write_seen
                 and self.current_turn >= 14):
             return ("ERROR: EARLY-WRITE BLOCK — turn "
                     f"{self.current_turn} with zero deliverable files "
-                    "written. Exploration tools (exec/read_file/mcp_call) "
-                    "are blocked until your first write_file. Write the "
-                    "deliverable skeleton NOW (exact paths from the "
-                    "instruction, structured placeholder content), then "
-                    "continue calculating and update the files "
-                    "incrementally. Only files on disk are graded.")
+                    "produced (skeleton placeholders, /tmp files and "
+                    "helper scripts do not count). Exploration tools "
+                    "(exec/read_file/mcp_call) are blocked until your "
+                    "first deliverable write. Fill/replace the skeleton "
+                    f"deliverable(s) {self.skeleton_paths or self.named_paths} "
+                    "NOW, then continue calculating and update the files "
+                    "incrementally. Only deliverable files are graded.")
+        return None
+
+    # -- production gate ---------------------------------------------------
+    def production_triggered(self):
+        elapsed = time.monotonic() - self.started
+        return (self.phase != "verify"
+                and (self.current_turn >= 40
+                     or elapsed >= 0.4 * self.total_seconds))
+
+    async def refresh_production(self):
+        """Active while skeleton deliverables remain unchanged (or, with
+        no skeleton, while nothing deliverable has been produced)."""
+        if not self.production_triggered():
+            self.production_active = False
+            return False
+        if self.current_turn - self._production_check_turn < 5:
+            return self.production_active
+        self._production_check_turn = self.current_turn
+        if self.skeleton_paths:
+            script = (
+                "import hashlib,os\n"
+                f"paths={self.skeleton_paths!r}\n"
+                "for p in paths:\n"
+                "    h=(hashlib.sha256(open(p,'rb').read()).hexdigest()\n"
+                "       if os.path.exists(p) else 'MISSING')\n"
+                "    print(p,h)\n")
+            try:
+                res = await self.bridge.exec(
+                    f"cd {shlex.quote(self.workdir)} 2>/dev/null; "
+                    "python3 - <<'PYEOF'\n" + script + "PYEOF", 60)
+            except Cancelled:
+                raise
+            except Exception:
+                return self.production_active
+            unchanged = []
+            for line in (res.get("output") or "").splitlines():
+                parts = line.rsplit(None, 1)
+                if len(parts) == 2 and \
+                        parts[1] == self.skeleton.get(parts[0]):
+                    unchanged.append(parts[0])
+            # write_file production also counts even between hash checks
+            unchanged = [p for p in unchanged
+                         if p not in self.deliverable_written]
+            self.production_active = bool(unchanged)
+            self._unchanged_skeleton = unchanged
+        else:
+            self.production_active = not (
+                self.write_calls or self.disk_write_seen
+                or await self.refresh_disk_writes())
+            self._unchanged_skeleton = []
+        return self.production_active
+
+    def production_block(self, name, args):
+        if not self.production_active:
+            return None
+        unchanged = getattr(self, "_unchanged_skeleton", []) \
+            or self.skeleton_paths
+        if name in ("read_file", "mcp_call"):
+            return ("ERROR: PRODUCTION BLOCK — deliverable skeleton(s) "
+                    f"still unchanged: {unchanged}. Exploration "
+                    "(read_file/mcp_call) is blocked until every skeleton "
+                    "is filled/replaced with real content. Produce the "
+                    "deliverables now; verify afterwards.")
+        if name == "exec":
+            command = args.get("command") or ""
+            targets = [p.rsplit("/", 1)[-1] for p in
+                       self.skeleton_paths + self.named_paths]
+            if "output/" in command or any(t and t in command
+                                           for t in targets):
+                return None
+            return ("ERROR: PRODUCTION BLOCK — deliverable skeleton(s) "
+                    f"still unchanged: {unchanged}. Exec is allowed only "
+                    "for generating deliverables (command must reference "
+                    "output/ or a deliverable filename). Stop exploring; "
+                    "write/generate the deliverable files now.")
         return None
 
     async def run(self):
         recon_notes = await self.recon()
-        instruction = self.task.get("instruction") or ""
+        skeleton_notes = await self.create_skeleton()
+        instruction = self.instruction
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content":
@@ -909,6 +1186,7 @@ class Agent:
                 f"Time budget: about {int(self.remaining() // 60)} minutes. "
                 "Reserve the last portion for verification.\n\n"
                 f"RECON:\n{recon_notes}\n\n"
+                + (skeleton_notes + "\n\n" if skeleton_notes else "") +
                 "Begin: state your plan (deliverables, hard constraints, "
                 "approach), register every hard constraint with the "
                 "constraint_ledger tool, then execute with tools."},
@@ -967,19 +1245,33 @@ class Agent:
                              "instruction.")
                 messages.append({"role": "system", "content":
                     "EARLY-WRITE DIRECTIVE: it is turn "
-                    f"{turn} and you have written ZERO files. Stop "
-                    "exploring/planning. Your NEXT tool call must be "
-                    "write_file creating the deliverable skeleton file(s) "
-                    "NOW — structured placeholder content (headings, "
-                    "sections, tables, known values, TODO markers for "
-                    "pending calculations) is enough." + path_hint +
-                    " A partial deliverable on disk beats a perfect plan; "
-                    "only files are graded. From turn 14, exec/read_file/"
-                    "mcp_call are blocked until the first write happens. "
-                    "After the skeleton, write incrementally after each "
-                    "calculation."})
+                    f"{turn} and you have produced ZERO deliverable files "
+                    "(skeleton placeholders, /tmp files and helper "
+                    "scripts do not count). Stop exploring/planning. "
+                    "Your NEXT tool call must fill/replace a deliverable "
+                    "file with real content NOW — structured partial "
+                    "content (headings, tables, known values, TODO "
+                    "markers) is enough." + path_hint +
+                    " Only deliverable files are graded. From turn 14, "
+                    "exec/read_file/mcp_call are blocked until the first "
+                    "deliverable write happens. Write incrementally "
+                    "after each calculation."})
                 await self.bridge.log(
                     f"early-write directive injected at turn {turn}")
+            if await self.refresh_production() \
+                    and not self.production_directive_sent:
+                self.production_directive_sent = True
+                messages.append({"role": "system", "content":
+                    "PRODUCTION DIRECTIVE: 40% of the budget (or turn 40) "
+                    "reached and deliverable skeleton(s) are still "
+                    f"unchanged: {getattr(self, '_unchanged_skeleton', [])}. "
+                    "Stop reading/exploring. read_file/mcp_call are now "
+                    "blocked, and exec is allowed only for generating "
+                    "deliverables (reference output/ or a deliverable "
+                    "filename). Fill/replace every skeleton with real "
+                    "content now, then verify."})
+                await self.bridge.log(
+                    f"production directive injected at turn {turn}")
             messages = self.shrink_context(messages)
             chat_task = asyncio.create_task(self.model.chat(messages, TOOLS))
             cancel_task = asyncio.create_task(self.bridge.cancelled.wait())
@@ -1102,8 +1394,16 @@ class Agent:
                             and self.write_calls == 0
                             and not self.disk_write_seen):
                         await self.refresh_disk_writes()
-                    blocked = self.early_write_block(name) \
-                        or self.circuit_check(name, args)
+                    prod_block = self.production_block(name, args)
+                    if prod_block is not None:
+                        blocked = prod_block
+                    elif self.production_active and name == "exec":
+                        # Production-allowed generating exec bypasses the
+                        # early-write block (it IS the deliverable write).
+                        blocked = self.circuit_check(name, args)
+                    else:
+                        blocked = self.early_write_block(name) \
+                            or self.circuit_check(name, args)
                     if blocked is not None:
                         result = blocked
                     else:
@@ -1123,6 +1423,9 @@ class Agent:
         base = (text or "").strip() or "Task ended; see deliverable files."
         if "Files written" not in base:
             base += f"\n\nFiles written: {files}"
+        if self.skeleton_paths and not self.deliverable_written:
+            base += (f"\n\nSkeleton placeholders only (unfilled): "
+                     f"{', '.join(self.skeleton_paths)}")
         if "Constraint ledger:" not in base:
             base += f"\n\n{self.ledger_summary()}"
         return base
