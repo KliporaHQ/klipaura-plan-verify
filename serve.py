@@ -478,7 +478,7 @@ do not spend remaining budget on polish.
 key results, and how constraints were verified, plus deliverables = exact paths of \
 every deliverable file (the harness checks each exists and is non-empty).
 
-HARD RULE — WRITE EARLY, PRODUCE DELIVERABLES: the harness pre-creates structured skeleton placeholders for deliverable files named in the instruction (never overwriting existing files). Skeletons are NOT production: you must fill/replace every one with real content. Only writes to deliverable locations count — output/ paths, workdir-root deliverable files, or exact paths named in the instruction, with deliverable extensions. Helper/read/search scripts and anything under /tmp NEVER count. Write incrementally after every calculation. Cap recon to essentials: batch reads, head/tail/grep. Enforcement: no deliverable write by turn 8 triggers a directive; from turn 14 exploration is blocked until a deliverable write; at 40% of the time budget or turn 40, if skeletons are still unchanged, a PRODUCTION gate blocks read_file/mcp_call and any exec not generating deliverables. Register the constraint ledger by turn 6 (exploration blocked from turn 10 until you do). If the instruction names a package zip, the harness deterministically rebuilds it from deliverable files on disk before finish/cancel flush — keep the named contents as real files in output/.
+HARD RULE — WRITE EARLY, PRODUCE DELIVERABLES: the harness pre-creates structured skeleton placeholders for deliverable files named in the instruction (never overwriting existing files). Skeletons are NOT production: you must fill/replace every one with real content. Only writes to deliverable locations count — output/ paths, workdir-root deliverable files, or exact paths named in the instruction, with deliverable extensions. Helper/read/search scripts and anything under /tmp NEVER count. Write incrementally after every calculation. Cap recon to essentials: batch reads, head/tail/grep. Enforcement: no deliverable write by turn 8 triggers a directive; from turn 14 exploration is blocked until a deliverable write; PRODUCTION DEADLINE at 25% of the time budget or turn 25 (whichever first): if real (non-skeleton) deliverable content totals <=2KB, exec/read_file/mcp_call are blocked except production exec generating deliverables — STOP research and write complete draft deliverables from knowledge, refine after; at 50% or turn 50 the block returns until real content exceeds 10KB. Register the constraint ledger by turn 6 (exploration blocked from turn 10 until you do). If the instruction names a package zip, the harness deterministically rebuilds it from deliverable files on disk before finish/cancel flush — keep the named contents as real files in output/.
 
 Rules: never invent input data — if data is missing, state the assumption and choose \
 the conservative, code-compliant option. If a tool fails, diagnose and retry a \
@@ -564,6 +564,16 @@ class Agent:
         self.production_active = False
         self.production_directive_sent = False
         self._production_check_turn = -10
+        # v8 hard production enforcement: scored tasks wrote real files;
+        # zero tasks researched until budget flush shipped skeleton zips.
+        # Stage 1 at 25% elapsed OR turn 25 needs >2KB real content;
+        # stage 2 at 50% OR turn 50 needs >10KB. Verify phase exempt.
+        self.production_stage = 0
+        self.production_directives_sent = set()
+        self.real_content_bytes = 0
+        self._written_bytes = {}   # rel path -> bytes via write_file
+        self.prod1_bytes = env_int("HARNESS_PROD1_BYTES", 2048)
+        self.prod2_bytes = env_int("HARNESS_PROD2_BYTES", 10240)
         # v6: deterministic packaging + ledger enforcement. v5 shipped a
         # 75-byte empty skeleton zip, score 0.0, no ledger registered,
         # 6.26M input tokens.
@@ -796,6 +806,20 @@ class Agent:
                 self.deliverable_written.add(self._rel_path(path))
                 if path not in self.files_written:
                     self.files_written.append(path)
+                # v8: track real bytes so crossing a production
+                # threshold unblocks immediately, same turn.
+                rel = self._rel_path(path)
+                if bool(args.get("append")):
+                    self._written_bytes[rel] = \
+                        self._written_bytes.get(rel, 0) + len(content)
+                else:
+                    self._written_bytes[rel] = len(content)
+                self.real_content_bytes = max(
+                    self.real_content_bytes,
+                    sum(self._written_bytes.values()))
+                if self.production_active and \
+                        self.real_content_bytes > self.production_threshold():
+                    self.production_active = False
             return f"write {'ok' if res.get('ok') else 'FAILED'}: {path} ({res.get('size', len(content))} bytes)"
         if name == "mcp_call":
             server = self.mcp.get(args.get("server", ""))
@@ -1316,67 +1340,130 @@ class Agent:
         except Exception:
             pass
 
-    # -- production gate ---------------------------------------------------
-    def production_triggered(self):
+    # -- production gate (v8 hard enforcement) ---------------------------
+    def production_stage_now(self):
+        """0 = no deadline yet, 1 = 25%/turn25 (>2KB), 2 = 50%/turn50
+        (>10KB). Verify phase (last 22%) is exempt, unchanged."""
+        if self.phase == "verify":
+            return 0
         elapsed = time.monotonic() - self.started
-        return (self.phase != "verify"
-                and (self.current_turn >= 40
-                     or elapsed >= 0.4 * self.total_seconds))
+        if self.current_turn >= 50 or elapsed >= 0.5 * self.total_seconds:
+            return 2
+        if self.current_turn >= 25 or elapsed >= 0.25 * self.total_seconds:
+            return 1
+        return 0
+
+    def production_threshold(self):
+        return self.prod2_bytes if self.production_stage >= 2 \
+            else self.prod1_bytes
+
+    def production_triggered(self):
+        return self.production_stage_now() > 0
+
+    async def measure_real_content(self):
+        """Total bytes of real (non-skeleton, non-placeholder) deliverable
+        content on disk. Zip excluded when named contents exist (would
+        double-count); counted when it is the only deliverable."""
+        script = (
+            "import hashlib,os\n"
+            "skip={'.git','.venv','node_modules','__pycache__'}\n"
+            "for root,dirs,files in os.walk('.'):\n"
+            "    dirs[:]=[d for d in dirs if d not in skip]\n"
+            "    if root.count(os.sep)>3: dirs[:]=[]\n"
+            "    for f in files:\n"
+            "        p=os.path.join(root,f)[2:]\n"
+            "        try:\n"
+            "            st=os.stat(p)\n"
+            "            head=open(p,'rb').read(4096)\n"
+            "            ph=1 if (b'SKELETON placeholder' in head or "
+            "b'SKELETON - replace' in head or "
+            "b'SKELETON deliverable' in head) else 0\n"
+            "            h=hashlib.sha256(open(p,'rb').read()).hexdigest() "
+            "if st.st_size<=2000000 else '-'\n"
+            "            print(p, st.st_size, h, ph, int(st.st_mtime))\n"
+            "        except Exception: pass\n")
+        try:
+            res = await self.bridge.exec(
+                f"cd {shlex.quote(self.workdir)} 2>/dev/null; "
+                "python3 - <<'PYEOF'\n" + script + "PYEOF", 60)
+        except Cancelled:
+            raise
+        except Exception:
+            return self.real_content_bytes
+        has_contents = any(not p.lower().endswith(".zip")
+                           for p in self.named_paths)
+        total = 0
+        unchanged = []
+        for line in (res.get("output") or "").splitlines():
+            parts = line.rsplit(None, 4)
+            if len(parts) != 5:
+                continue
+            path, size, digest, ph, mtime = parts
+            try:
+                size, mtime = int(size), int(mtime)
+            except ValueError:
+                continue
+            if digest == self.skeleton.get(path):
+                unchanged.append(path)
+                continue
+            if ph == "1" or not self.is_deliverable_path(path):
+                continue
+            if path.lower().endswith(".zip") and has_contents:
+                continue
+            # Pre-existing inputs never count: must be new/changed since
+            # task start, or a named/written deliverable (hash differs
+            # from skeleton baseline, checked above).
+            if mtime < self.started_epoch - 1 and \
+                    path not in self.deliverable_written and \
+                    path not in self.named_paths:
+                continue
+            total += size
+            self.deliverable_written.add(path)
+        self._unchanged_skeleton = [p for p in unchanged
+                                    if p not in self.deliverable_written]
+        # write_file tracking is a floor (covers same-turn writes and
+        # files the scan depth missed).
+        self.real_content_bytes = max(total,
+                                      sum(self._written_bytes.values()))
+        return self.real_content_bytes
 
     async def refresh_production(self):
-        """Active while skeleton deliverables remain unchanged (or, with
-        no skeleton, while nothing deliverable has been produced)."""
-        if not self.production_triggered():
+        """Active while real deliverable content is at/below the stage
+        threshold. Rechecked every turn once a deadline hits."""
+        stage = self.production_stage_now()
+        self.production_stage = stage
+        if not stage:
             self.production_active = False
             return False
-        if self.current_turn - self._production_check_turn < 5:
+        if self._production_check_turn == self.current_turn:
             return self.production_active
+        if getattr(self, "_prod_satisfied_stage", 0) >= stage:
+            self.production_active = False
+            return False
         self._production_check_turn = self.current_turn
-        if self.skeleton_paths:
-            script = (
-                "import hashlib,os\n"
-                f"paths={self.skeleton_paths!r}\n"
-                "for p in paths:\n"
-                "    h=(hashlib.sha256(open(p,'rb').read()).hexdigest()\n"
-                "       if os.path.exists(p) else 'MISSING')\n"
-                "    print(p,h)\n")
-            try:
-                res = await self.bridge.exec(
-                    f"cd {shlex.quote(self.workdir)} 2>/dev/null; "
-                    "python3 - <<'PYEOF'\n" + script + "PYEOF", 60)
-            except Cancelled:
-                raise
-            except Exception:
-                return self.production_active
-            unchanged = []
-            for line in (res.get("output") or "").splitlines():
-                parts = line.rsplit(None, 1)
-                if len(parts) == 2 and \
-                        parts[1] == self.skeleton.get(parts[0]):
-                    unchanged.append(parts[0])
-            # write_file production also counts even between hash checks
-            unchanged = [p for p in unchanged
-                         if p not in self.deliverable_written]
-            self.production_active = bool(unchanged)
-            self._unchanged_skeleton = unchanged
-        else:
-            self.production_active = not (
-                self.write_calls or self.disk_write_seen
-                or await self.refresh_disk_writes())
-            self._unchanged_skeleton = []
+        real = await self.measure_real_content()
+        self.production_active = real <= self.production_threshold()
+        if not self.production_active:
+            self._prod_satisfied_stage = stage
         return self.production_active
 
     def production_block(self, name, args):
         if not self.production_active:
             return None
+        stage = max(1, self.production_stage)
+        need = self.production_threshold()
         unchanged = getattr(self, "_unchanged_skeleton", []) \
             or self.skeleton_paths
+        detail = (f"stage {stage} deadline passed with only "
+                  f"{self.real_content_bytes} bytes of real deliverable "
+                  f"content (need >{need}); unchanged skeleton(s): "
+                  f"{unchanged}. STOP research: write complete draft "
+                  "deliverables NOW from knowledge, refine after. Only "
+                  "deliverable files are graded.")
         if name in ("read_file", "mcp_call"):
-            return ("ERROR: PRODUCTION BLOCK — deliverable skeleton(s) "
-                    f"still unchanged: {unchanged}. Exploration "
-                    "(read_file/mcp_call) is blocked until every skeleton "
-                    "is filled/replaced with real content. Produce the "
-                    "deliverables now; verify afterwards.")
+            return ("ERROR: PRODUCTION BLOCK \u2014 " + detail +
+                    " Exploration (read_file/mcp_call) is blocked until "
+                    "real content exceeds the threshold.")
         if name == "exec":
             command = args.get("command") or ""
             targets = [p.rsplit("/", 1)[-1] for p in
@@ -1384,11 +1471,10 @@ class Agent:
             if "output/" in command or any(t and t in command
                                            for t in targets):
                 return None
-            return ("ERROR: PRODUCTION BLOCK — deliverable skeleton(s) "
-                    f"still unchanged: {unchanged}. Exec is allowed only "
-                    "for generating deliverables (command must reference "
-                    "output/ or a deliverable filename). Stop exploring; "
-                    "write/generate the deliverable files now.")
+            return ("ERROR: PRODUCTION BLOCK \u2014 " + detail +
+                    " Exec is allowed only for generating deliverables "
+                    "(command must reference output/ or a deliverable "
+                    "filename).")
         return None
 
     async def run(self):
@@ -1490,20 +1576,33 @@ class Agent:
                     "after each calculation."})
                 await self.bridge.log(
                     f"early-write directive injected at turn {turn}")
-            if await self.refresh_production() \
-                    and not self.production_directive_sent:
+            if await self.refresh_production() and \
+                    self.production_stage not in \
+                    self.production_directives_sent:
+                stage = self.production_stage
+                self.production_directives_sent.add(stage)
                 self.production_directive_sent = True
+                when = ("50% of the budget (or turn 50)"
+                        if stage >= 2 else
+                        "25% of the budget (or turn 25)")
                 messages.append({"role": "system", "content":
-                    "PRODUCTION DIRECTIVE: 40% of the budget (or turn 40) "
-                    "reached and deliverable skeleton(s) are still "
-                    f"unchanged: {getattr(self, '_unchanged_skeleton', [])}. "
-                    "Stop reading/exploring. read_file/mcp_call are now "
-                    "blocked, and exec is allowed only for generating "
-                    "deliverables (reference output/ or a deliverable "
-                    "filename). Fill/replace every skeleton with real "
-                    "content now, then verify."})
+                    f"PRODUCTION DIRECTIVE (stage {stage}): {when} "
+                    f"reached with only {self.real_content_bytes} bytes "
+                    "of real deliverable content (need >"
+                    f"{self.production_threshold()}); unchanged "
+                    "skeleton(s): "
+                    f"{getattr(self, '_unchanged_skeleton', [])}. "
+                    "STOP research. Write complete draft deliverables "
+                    "NOW from knowledge — full structure, stated "
+                    "assumptions, best-estimate values — then refine "
+                    "after. exec/read_file/mcp_call are blocked except "
+                    "production exec generating deliverables (reference "
+                    "output/ or a deliverable filename) until real "
+                    "content exceeds the threshold. A complete draft "
+                    "scores; a skeleton zip scores zero."})
                 await self.bridge.log(
-                    f"production directive injected at turn {turn}")
+                    f"production directive stage {stage} injected at "
+                    f"turn {turn} real_bytes={self.real_content_bytes}")
             messages = self.shrink_context(messages)
             chat_task = asyncio.create_task(self.model.chat(messages, TOOLS))
             cancel_task = asyncio.create_task(self.bridge.cancelled.wait())

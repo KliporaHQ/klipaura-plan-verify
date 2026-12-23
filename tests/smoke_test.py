@@ -306,6 +306,40 @@ SCRIPT_V7 = [
 ]
 
 
+SCRIPT_V8 = (
+    [("constraint_ledger", {"action": "declare_none"},
+      "Plan: output/report.md and output/data.csv.")]
+    + [("write_file", {"path": f"/tmp/helper_{i}.py",
+                       "content": "# helper\n"},
+        f"Researching via helpers {i}.") for i in range(24)]  # turns 1-24
+    # turn 25: stage-1 production deadline, zero real content
+    + [("read_file", {"path": "input.txt"}, "Reading input again."),
+       ("exec", {"command": "cat input.txt"}, "Exec-reading input."),
+       ("write_file", {"path": "output/report.md",
+                       "content": "# Report\nDesign load = 12 kN.\n"
+                                  + "detail " * 400},
+        "Writing complete draft report (>2KB)."),
+       ("read_file", {"path": "input.txt"}, "Unblocked read.")]
+    + [("write_file", {"path": f"/tmp/helper_b{i}.py",
+                       "content": "# helper\n"},
+        f"More research {i}.") for i in range(21)]  # turns 29-49
+    # turn 50: stage-2 escalation, real content ~2.8KB <= 10KB
+    + [("read_file", {"path": "input.txt"}, "Reading input yet again."),
+       ("write_file", {"path": "output/data.csv",
+                       "content": "item,load_kn\n" + "beam,12\n" * 1200},
+        "Writing data.csv (total real content >10KB)."),
+       ("read_file", {"path": "input.txt"}, "Unblocked again."),
+       ("finish", {"summary": "Drafts written.",
+                   "deliverables": ["output/report.md", "output/data.csv"]},
+        "Done early."),
+       ("read_file", {"path": "output/report.md"}, "Verifying."),
+       ("finish", {"summary": "Deliverables: output/report.md and "
+                             "output/data.csv, load 12 kN.",
+                   "deliverables": ["output/report.md", "output/data.csv"]},
+        "Verified.")]
+)
+
+
 class MockModel(BaseHTTPRequestHandler):
     script = SCRIPT1
     delay = 0
@@ -889,6 +923,43 @@ async def main():
         proc.terminate(); model.shutdown()
 
 
+
+    # ---- Test 14: v8 hard production deadlines (stage1/stage2) ----
+    model, mport, model_cls = start_model(script=SCRIPT_V8)
+    proc = start_harness(mport, 18778)
+    await wait_ready(proc, 18778)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            open(os.path.join(workdir, "input.txt"), "w").write(
+                "required >= 10 kN\n")
+            frames, requests = await run_evaluator(
+                18778, workdir,
+                instruction="Produce output/report.md and output/data.csv "
+                            "stating a design load of at least 10 kN.")
+            rsize = os.path.getsize(os.path.join(workdir, "output/report.md"))
+            dsize = os.path.getsize(os.path.join(workdir, "output/data.csv"))
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST14 requests:", requests)
+        print("TEST14 sizes:", rsize, dsize)
+        print("TEST14 done:", done[0]["final_message"][:200] if done else None)
+        if "PRODUCTION DIRECTIVE (stage 1)" not in bodies:
+            failures.append("test14 stage-1 directive not sent")
+        if "PRODUCTION DIRECTIVE (stage 2)" not in bodies:
+            failures.append("test14 stage-2 directive not sent")
+        if "STOP research" not in bodies:
+            failures.append("test14 STOP-research wording missing")
+        if bodies.count("PRODUCTION BLOCK") < 3:
+            failures.append("test14 production block count <3 "
+                            f"({bodies.count('PRODUCTION BLOCK')})")
+        if rsize <= 2048 or rsize + dsize <= 10240:
+            failures.append(f"test14 deliverable sizes too small {rsize} {dsize}")
+        if not done or "deliverables verified on disk" \
+                not in done[0]["final_message"]:
+            failures.append("test14 finish not accepted after production")
+    finally:
+        proc.terminate(); model.shutdown()
+
     if failures:
         print("SMOKE FAIL:", failures)
         sys.exit(1)
@@ -896,7 +967,8 @@ async def main():
           "checker + constraint ledger + circuit breaker + ablation switch "
           "+ early-write enforcement + exec-write detection "
           "+ v5 skeleton/production gate + v6 auto-package/ledger block "
-          "+ v7 opencode header/real-zip guard")
+          "+ v7 opencode header/real-zip guard "
+          "+ v8 hard production deadlines")
 
 
 if __name__ == "__main__":
