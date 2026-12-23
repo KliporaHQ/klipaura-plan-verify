@@ -15,6 +15,10 @@ Test 5 constraint ledger: registered hard constraint left unknown blocks
 Test 6 circuit breaker: identical failing exec twice trips the breaker;
   third identical call is blocked without reaching the evaluator; a
   different call still runs.
+Test 8 early-write: model that never writes gets directive at turn 8,
+  exploration blocked at turn 14, then writes and finishes.
+Test 9 exec-write: deliverable created via exec (not write_file) must
+  not trigger the early-write directive or block.
 Test 7 ablation: HARNESS_VERIFY_GATE=off allows immediate finish (no
   verify/ledger refusal) while the deterministic checker still runs.
 """
@@ -144,6 +148,42 @@ SCRIPT_ABLATION = [
     ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
                 "deliverables": ["report.md"]}, "Early finish (ablation)."),
 ]
+
+
+SCRIPT_EARLY_WRITE = (
+    [("exec", {"command": f"echo recon-{i}"}, f"Exploring {i}.")
+     for i in range(15)]  # turns 0-14; turn-14 exec must be blocked
+    + [
+        ("constraint_ledger", {"action": "declare_none"},
+         "Ledger allowed during block."),
+        ("write_file", {"path": "report.md",
+                        "content": "# Report\nDesign load = 12 kN.\n"},
+         "Writing skeleton/deliverable now."),
+        ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]},
+         "Done early."),
+        ("read_file", {"path": "report.md"}, "Verifying from disk."),
+        ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                    "deliverables": ["report.md"]}, "Verified."),
+    ]
+)
+
+
+SCRIPT_EXEC_WRITE = (
+    [("exec", {"command": "printf '# Report\\nDesign load = 12 kN.\\n' "
+                           "> report.md"},
+      "Plan: deliverable report.md, written via exec script.")]
+    + [("exec", {"command": f"echo calc-{i}"}, f"Calculating {i}.")
+       for i in range(15)]  # turns 1-15, past directive/block thresholds
+    + [
+        ("constraint_ledger", {"action": "declare_none"},
+         "No hard constraints beyond the deliverable."),
+        ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]},
+         "Done early."),
+        ("read_file", {"path": "report.md"}, "Verifying from disk."),
+        ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                    "deliverables": ["report.md"]}, "Verified."),
+    ]
+)
 
 
 class MockModel(BaseHTTPRequestHandler):
@@ -506,11 +546,68 @@ async def main():
     finally:
         proc.terminate(); model.shutdown()
 
+    # ---- Test 8: early-write directive + tool block, then write+finish ----
+    model, mport, model_cls = start_model(script=SCRIPT_EARLY_WRITE)
+    proc = start_harness(mport, 18772)
+    await wait_ready(proc, 18772)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            open(os.path.join(workdir, "input.txt"), "w").write("required >= 10 kN\n")
+            frames, requests = await run_evaluator(18772, workdir)
+            report = open(os.path.join(workdir, "report.md")).read()
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST8 requests:", requests)
+        print("TEST8 done:", done[0]["final_message"][:200] if done else None)
+        if "EARLY-WRITE DIRECTIVE" not in bodies:
+            failures.append("test8 early-write directive not sent to model")
+        if "EARLY-WRITE BLOCK" not in bodies:
+            failures.append("test8 early-write tool block not sent to model")
+        # execs reaching evaluator: recon + turns 0-13 (14) + disk-write
+        # checks at directive/block (2) + checker = 18. The blocked
+        # turn-14 exec must NOT appear.
+        if requests.count("exec") != 18:
+            failures.append(f"test8 expected 18 execs (blocked excluded), "
+                            f"got {requests}")
+        if "12 kN" not in report or not done:
+            failures.append("test8 report/done incorrect after write")
+        if not done or "deliverables verified on disk" not in done[0]["final_message"]:
+            failures.append("test8 finish not accepted after writing")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 9: exec-created deliverable must not trip early-write ----
+    model, mport, model_cls = start_model(script=SCRIPT_EXEC_WRITE)
+    proc = start_harness(mport, 18773)
+    await wait_ready(proc, 18773)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            open(os.path.join(workdir, "input.txt"), "w").write(
+                "required >= 10 kN\n")
+            frames, requests = await run_evaluator(18773, workdir)
+            report = open(os.path.join(workdir, "report.md")).read()
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST9 requests:", requests)
+        print("TEST9 done:", done[0]["final_message"][:200] if done else None)
+        if "EARLY-WRITE" in bodies:
+            failures.append("test9 early-write gate fired despite "
+                            "exec-created report.md")
+        if "12 kN" not in report or not done:
+            failures.append("test9 report/done incorrect")
+        if not done or "deliverables verified on disk" not in done[0]["final_message"]:
+            failures.append("test9 finish not accepted")
+        if not done or "report.md" not in done[0]["final_message"]:
+            failures.append("test9 exec-written file missing from summary")
+    finally:
+        proc.terminate(); model.shutdown()
+
     if failures:
         print("SMOKE FAIL:", failures)
         sys.exit(1)
     print("SMOKE PASS: happy path + verify gate + cancel + MCP + deterministic "
-          "checker + constraint ledger + circuit breaker + ablation switch")
+          "checker + constraint ledger + circuit breaker + ablation switch "
+          "+ early-write enforcement + exec-write detection")
 
 
 if __name__ == "__main__":

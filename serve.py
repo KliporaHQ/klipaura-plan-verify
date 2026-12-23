@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """KLIPAURA agent harness for Physical-Engineering's Last Exam (protocol v1).
 
-Written from scratch against the documented wire protocol. Design (v3):
+Written from scratch against the documented wire protocol. Design (v4):
 recon -> plan (deliverables + hard constraints registered in a ledger)
 -> execute tool loop (circuit breaker on repeated identical failures)
 -> independent verify pass (ledger audit + fix loop) -> deterministic
@@ -29,9 +29,9 @@ import httpx
 import websockets
 
 MAX_FRAME = 16 * 2**20
-TOOL_RESULT_CAP = 12_000          # chars returned to the model per tool call
-CONTEXT_SOFT_CAP = 260_000        # chars before old tool results are shrunk
-DEFAULT_MAX_TURNS = 220
+TOOL_RESULT_CAP = 8_000          # chars returned to the model per tool call
+CONTEXT_SOFT_CAP = 140_000        # chars before old tool results are shrunk
+DEFAULT_MAX_TURNS = 130
 
 
 def env_int(name, default):
@@ -452,6 +452,8 @@ do not spend remaining budget on polish.
 key results, and how constraints were verified, plus deliverables = exact paths of \
 every deliverable file (the harness checks each exists and is non-empty).
 
+HARD RULE — WRITE EARLY: create the deliverable skeleton files (exact paths from the instruction, structured placeholder content with headings/sections/tables) within the first 10 minutes and no later than turn 8, BEFORE deep exploration. Then write incrementally: after every calculation or design decision, immediately update the deliverable file on disk. A partial deliverable on disk beats a perfect plan in your head — only files are graded. Cap recon to essentials: batch reads, use head/tail/grep, never dump whole large files or directories repeatedly. The harness enforces this: no write by turn 8 triggers a directive, and from turn 14 exploration tools are blocked until the first write_file happens.
+
 Rules: never invent input data — if data is missing, state the assumption and choose \
 the conservative, code-compliant option. If a tool fails, diagnose and retry a \
 different way; do not give up while time remains. The harness circuit-breaker blocks \
@@ -485,8 +487,8 @@ class Agent:
                 "off", "0", "false", "no")
         # Budget ceilings (0 disables). Defaults are far above what a 6h
         # task should need, so they only stop runaway loops, not real work.
-        self.max_total_tokens = env_int("HARNESS_MAX_TOTAL_TOKENS", 30_000_000)
-        self.max_tool_calls = env_int("HARNESS_MAX_TOOL_CALLS", 1000)
+        self.max_total_tokens = env_int("HARNESS_MAX_TOTAL_TOKENS", 8_000_000)
+        self.max_tool_calls = env_int("HARNESS_MAX_TOOL_CALLS", 400)
         self.max_ledger_refusals = env_int("HARNESS_MAX_LEDGER_REFUSALS", 3)
         self.mcp = {}
         self.files_written = []
@@ -509,6 +511,20 @@ class Agent:
         self.budget_warned = False
         self.budget_grace_turns = 0
         self.early_exit_prompted = False
+        # Early-write enforcement (v4): lv-cable-sizing looped 78min/115
+        # requests with zero files written. Directive at turn 8, tool
+        # block at turn 14, until first successful write_file.
+        self.write_calls = 0
+        self.current_turn = 0
+        self.early_write_directive_sent = False
+        # Deliverables are often produced by exec (python -> xlsx/dxf/zip)
+        # or MCP CAD tools, not write_file. Counting only write_file would
+        # block exec at turn 14 even after real files landed on disk, so
+        # the early-write gate also checks the filesystem for files newer
+        # than task start before directing/blocking.
+        self.started_epoch = time.time()
+        self.disk_write_seen = False
+        self._disk_check_turn = -1
 
     def remaining(self):
         return self.deadline - time.monotonic()
@@ -725,8 +741,10 @@ class Agent:
             path = args.get("path", "")
             content = (args.get("content") or "").encode()
             res = await b.write_file(path, content, bool(args.get("append")))
-            if res.get("ok") and path not in self.files_written:
-                self.files_written.append(path)
+            if res.get("ok"):
+                self.write_calls += 1
+                if path not in self.files_written:
+                    self.files_written.append(path)
             return f"write {'ok' if res.get('ok') else 'FAILED'}: {path} ({res.get('size', len(content))} bytes)"
         if name == "mcp_call":
             server = self.mcp.get(args.get("server", ""))
@@ -802,13 +820,83 @@ class Agent:
         return True, f"deliverables verified on disk: {detail}"
 
     def shrink_context(self, messages):
-        total = sum(len(json.dumps(m, default=str)) for m in messages)
-        if total <= CONTEXT_SOFT_CAP:
+        """Keep system + instruction/plan + ledger-bearing messages and the
+        latest tool results; crush old tool outputs and long assistant
+        monologues so input tokens cannot balloon turn over turn."""
+        def total():
+            return sum(len(json.dumps(m, default=str)) for m in messages)
+        if total() <= CONTEXT_SOFT_CAP:
             return messages
-        for msg in messages[2:-14]:  # shrink old tool results, keep recent intact
-            if msg.get("role") == "tool" and len(msg.get("content") or "") > 1500:
-                msg["content"] = truncate(msg["content"], 1500)
+        for msg in messages[2:-8]:  # keep last 8 messages intact
+            content = msg.get("content") or ""
+            if not isinstance(content, str):
+                continue
+            if msg.get("role") == "tool" and len(content) > 600:
+                # Preserve ledger summaries verbatim; crush the rest.
+                if "Constraint ledger:" not in content:
+                    msg["content"] = truncate(content, 600)
+            elif msg.get("role") == "assistant" and len(content) > 800:
+                msg["content"] = truncate(content, 800)
+        if total() > CONTEXT_SOFT_CAP:  # second, harder pass
+            for msg in messages[2:-4]:
+                content = msg.get("content") or ""
+                if (msg.get("role") == "tool" and isinstance(content, str)
+                        and len(content) > 300
+                        and "Constraint ledger:" not in content):
+                    msg["content"] = truncate(content, 300)
         return messages
+
+    async def refresh_disk_writes(self):
+        """Detect deliverable files created via exec/MCP since task start.
+
+        Returns True if any non-empty file newer than task start exists
+        (caches/venvs excluded). On any failure returns False, preserving
+        the original write_file-only gate behaviour."""
+        if self.write_calls or self.disk_write_seen:
+            return True
+        if self._disk_check_turn == self.current_turn:
+            return self.disk_write_seen
+        self._disk_check_turn = self.current_turn
+        try:
+            res = await self.bridge.exec(
+                f"cd {self.workdir} 2>/dev/null; "
+                f"find . -maxdepth 4 -type f "
+                f"-newermt '@{self.started_epoch:.6f}' "
+                "-not -path './.git/*' -not -path '*/__pycache__/*' "
+                "-not -path './.venv/*' -not -path './node_modules/*' "
+                "-not -name '*.pyc' -size +0c 2>/dev/null | head -50", 60)
+            found = [ln.strip()[2:] if ln.strip().startswith("./")
+                     else ln.strip()
+                     for ln in (res.get("output") or "").splitlines()
+                     if ln.strip()]
+        except Cancelled:
+            raise
+        except Exception:
+            return False
+        if found:
+            self.disk_write_seen = True
+            for path in found:
+                if path not in self.files_written:
+                    self.files_written.append(path)
+            await self.bridge.log(
+                f"early-write gate: disk writes detected {found[:10]}")
+        return self.disk_write_seen
+
+    def early_write_block(self, name):
+        """From turn 14 with zero writes, block exploration tools until the
+        first write. Ledger/write/finish/cancel are never blocked."""
+        if (name in ("exec", "read_file", "mcp_call")
+                and self.write_calls == 0 and not self.disk_write_seen
+                and self.current_turn >= 14):
+            return ("ERROR: EARLY-WRITE BLOCK — turn "
+                    f"{self.current_turn} with zero deliverable files "
+                    "written. Exploration tools (exec/read_file/mcp_call) "
+                    "are blocked until your first write_file. Write the "
+                    "deliverable skeleton NOW (exact paths from the "
+                    "instruction, structured placeholder content), then "
+                    "continue calculating and update the files "
+                    "incrementally. Only files on disk are graded.")
+        return None
 
     async def run(self):
         recon_notes = await self.recon()
@@ -827,6 +915,7 @@ class Agent:
         ]
         nudges = 0
         for turn in range(self.max_turns):
+            self.current_turn = turn
             if self.bridge.cancelled.is_set():
                 raise Cancelled("cancelled")
             if self.remaining() <= 0:
@@ -867,6 +956,30 @@ class Agent:
                 self.budget_grace_turns += 1
                 if self.budget_grace_turns > 3:
                     break
+            if (turn >= 8 and self.write_calls == 0
+                    and not self.early_write_directive_sent
+                    and not await self.refresh_disk_writes()):
+                self.early_write_directive_sent = True
+                paths = sorted(set(self._PATH_RE.findall(instruction)))
+                path_hint = (" Exact deliverable path(s) named in the "
+                             f"instruction: {paths}." if paths else
+                             " Use the exact deliverable paths from the "
+                             "instruction.")
+                messages.append({"role": "system", "content":
+                    "EARLY-WRITE DIRECTIVE: it is turn "
+                    f"{turn} and you have written ZERO files. Stop "
+                    "exploring/planning. Your NEXT tool call must be "
+                    "write_file creating the deliverable skeleton file(s) "
+                    "NOW — structured placeholder content (headings, "
+                    "sections, tables, known values, TODO markers for "
+                    "pending calculations) is enough." + path_hint +
+                    " A partial deliverable on disk beats a perfect plan; "
+                    "only files are graded. From turn 14, exec/read_file/"
+                    "mcp_call are blocked until the first write happens. "
+                    "After the skeleton, write incrementally after each "
+                    "calculation."})
+                await self.bridge.log(
+                    f"early-write directive injected at turn {turn}")
             messages = self.shrink_context(messages)
             chat_task = asyncio.create_task(self.model.chat(messages, TOOLS))
             cancel_task = asyncio.create_task(self.bridge.cancelled.wait())
@@ -984,7 +1097,13 @@ class Agent:
                                   f"check FAILED — {detail}")
                 else:
                     self.tool_calls += 1
-                    blocked = self.circuit_check(name, args)
+                    if (name in ("exec", "read_file", "mcp_call")
+                            and self.current_turn >= 14
+                            and self.write_calls == 0
+                            and not self.disk_write_seen):
+                        await self.refresh_disk_writes()
+                    blocked = self.early_write_block(name) \
+                        or self.circuit_check(name, args)
                     if blocked is not None:
                         result = blocked
                     else:
