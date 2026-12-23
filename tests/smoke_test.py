@@ -283,11 +283,35 @@ SCRIPT_LEDGER_BLOCK = (
 )
 
 
+SCRIPT_V7 = [
+    ("constraint_ledger",
+     {"action": "register", "constraints": [
+         {"id": "C1", "description": "design load >= 10 kN",
+          "type": "hard", "source": "instruction"}]},
+     "Plan: output/submission.zip with report.md and data.csv."),
+    ("write_file", {"path": "output/report.md", "content": "small\n"},
+     "Writing small disk report."),
+    ("exec", {"command": "python3 -c \"import zipfile; z=zipfile.ZipFile('output/submission.zip','w'); z.writestr('report.md','# Report\\nDesign load = 12 kN.\\n'+'detail '*200); z.writestr('data.csv','item,load_kn\\nbeam,12\\n'+'row,1\\n'*100); z.close()\""},
+     "Building real zip myself."),
+    ("finish", {"summary": "Package output/submission.zip ready.",
+                "deliverables": ["output/submission.zip"]}, "Done early."),
+    ("read_file", {"path": "output/report.md"}, "Verifying."),
+    ("constraint_ledger",
+     {"action": "update", "id": "C1", "status": "pass",
+      "evidence": "zip report states 12 kN >= 10 kN"},
+     "Ledger verified."),
+    ("finish", {"summary": "Deliverable: output/submission.zip, load 12 kN.",
+                "deliverables": ["output/submission.zip"]},
+     "Verified; real zip must be preserved."),
+]
+
+
 class MockModel(BaseHTTPRequestHandler):
     script = SCRIPT1
     delay = 0
     counter = 0
     bodies = []
+    req_headers = []
     lock = threading.Lock()
 
     def log_message(self, *a):
@@ -302,6 +326,7 @@ class MockModel(BaseHTTPRequestHandler):
             i = type(self).counter
             type(self).counter += 1
             type(self).bodies.append(raw.decode("utf-8", "replace"))
+            type(self).req_headers.append(dict(self.headers))
         name, args, content = type(self).script[min(i, len(type(self).script) - 1)]
         body = sse_tool_call(f"call_{i}", name, args, content).encode()
         self.send_response(200)
@@ -313,7 +338,7 @@ class MockModel(BaseHTTPRequestHandler):
 
 def start_model(script=SCRIPT1, delay=0):
     cls = type("M", (MockModel,), {"counter": 0, "delay": delay,
-                                   "script": script, "bodies": [],
+                                   "script": script, "bodies": [], "req_headers": [],
                                    "lock": threading.Lock()})
     server = ThreadingHTTPServer(("127.0.0.1", 0), cls)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -773,7 +798,7 @@ async def main():
             failures.append(f"test11 zip missing named contents {znames}")
         if "12 kN" not in zreport or "beam,12" not in zdata:
             failures.append("test11 zip contents are not the real files")
-        if not done or "auto-packaged output/submission.zip" \
+        if not done or "auto-package rebuilt output/submission.zip" \
                 not in done[0]["final_message"]:
             failures.append("test11 auto-package detail missing from done")
         if not done or "deliverables verified on disk" \
@@ -814,13 +839,64 @@ async def main():
     finally:
         proc.terminate(); model.shutdown()
 
+    # ---- Test 13: v7 opencode session header + real zip preserved ----
+    os.environ["MODEL_BASE_URL"] = "https://opencode.ai/zen/go/v1"
+    os.environ["HARNESS_TRUST_ENV"] = "0"
+    try:
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location(
+            "serve_v7", os.path.join(HARNESS_DIR, "serve.py"))
+        _mod = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_mod)
+        _hdrs = _mod.ModelClient()._headers()
+        if not _hdrs.get("x-opencode-session"):
+            failures.append("test13 opencode host did not set session header")
+    finally:
+        os.environ.pop("MODEL_BASE_URL", None)
+        os.environ.pop("HARNESS_TRUST_ENV", None)
+    model, mport, model_cls = start_model(script=SCRIPT_V7)
+    proc = start_harness(mport, 18777, extra_env={
+        "HARNESS_SESSION_HEADER": "1",
+        "HARNESS_EXTRA_HEADERS_JSON": '{"x-test-extra": "yes"}'})
+    await wait_ready(proc, 18777)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(
+                18777, workdir,
+                instruction="Produce output/submission.zip containing "
+                            "report.md and data.csv stating a design "
+                            "load of at least 10 kN.")
+            import zipfile as _zf
+            zpath = os.path.join(workdir, "output/submission.zip")
+            with _zf.ZipFile(zpath) as z:
+                zreport = z.read("report.md").decode()
+                zdata = z.read("data.csv").decode()
+        done = [f for f in frames if f["type"] == "done"]
+        sent = [h.get("x-opencode-session") or h.get("X-Opencode-Session")
+                for h in model_cls.req_headers]
+        extra = [h.get("x-test-extra") or h.get("X-Test-Extra")
+                 for h in model_cls.req_headers]
+        print("TEST13 session headers:", sent)
+        print("TEST13 done:", done[0]["final_message"][:300] if done else None)
+        if not sent or not all(sent) or len(set(sent)) != 1:
+            failures.append(f"test13 session header missing/unstable {sent}")
+        if not extra or not all(v == "yes" for v in extra):
+            failures.append(f"test13 extra header missing {extra}")
+        if len(zreport) < 1000 or "12 kN" not in zreport or len(zdata) < 500:
+            failures.append("test13 real zip was shrunk/overwritten")
+        if not done or "kept-real-zip" not in done[0]["final_message"]:
+            failures.append("test13 kept-real-zip decision not logged in done")
+    finally:
+        proc.terminate(); model.shutdown()
+
+
     if failures:
         print("SMOKE FAIL:", failures)
         sys.exit(1)
     print("SMOKE PASS: happy path + verify gate + cancel + MCP + deterministic "
           "checker + constraint ledger + circuit breaker + ablation switch "
           "+ early-write enforcement + exec-write detection "
-          "+ v5 skeleton/production gate + v6 auto-package/ledger block")
+          "+ v5 skeleton/production gate + v6 auto-package/ledger block "
+          "+ v7 opencode header/real-zip guard")
 
 
 if __name__ == "__main__":

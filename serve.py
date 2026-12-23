@@ -24,6 +24,8 @@ import shlex
 import sys
 import time
 import traceback
+import uuid
+from urllib.parse import urlparse
 
 import httpx
 import websockets
@@ -263,6 +265,31 @@ class ModelClient:
         trust_env = os.environ.get("HARNESS_TRUST_ENV", "1") != "0"
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(1800.0, connect=60.0), trust_env=trust_env)
+        # OpenCode Go requires x-opencode-session (else HTTP 400
+        # MissingSessionID); one uuid per task session (this client).
+        self.session_id = str(uuid.uuid4())
+        host = (urlparse(self.base).hostname or "").lower()
+        self.send_session_header = (
+            "opencode.ai" in host
+            or os.environ.get("HARNESS_SESSION_HEADER") == "1")
+        self.extra_headers = {}
+        raw = os.environ.get("HARNESS_EXTRA_HEADERS_JSON") or ""
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    self.extra_headers = {
+                        str(k): str(v) for k, v in parsed.items()}
+            except Exception:
+                self.extra_headers = {}
+
+    def _headers(self):
+        headers = {"Authorization": f"Bearer {self.key}",
+                   "Content-Type": "application/json"}
+        if self.send_session_header:
+            headers["x-opencode-session"] = self.session_id
+        headers.update(self.extra_headers)
+        return headers
 
     def _marked(self, messages):
         """Claude prompt-cache breakpoints on system + newest message."""
@@ -310,8 +337,7 @@ class ModelClient:
         raise RuntimeError(f"model call failed after retries: {last_err}")
 
     async def _stream_once(self, payload):
-        headers = {"Authorization": f"Bearer {self.key}",
-                   "Content-Type": "application/json"}
+        headers = self._headers()
         content_parts, tool_calls, usage, finish = [], {}, None, None
         async with self.http.stream("POST", f"{self.base}/chat/completions",
                                     json=payload, headers=headers) as resp:
@@ -1165,19 +1191,25 @@ class Agent:
             f"contents={contents!r}\n"
             f"payload=json.loads({json.dumps(json.dumps(payload))})\n"
             f"exts={self._DELIV_EXTS!r}\n"
-            "created=[]\n"
-            "for path in contents:\n"
-            "    if not os.path.isfile(path) or os.path.getsize(path)==0:\n"
-            "        d=os.path.dirname(path)\n"
-            "        os.makedirs(d,exist_ok=True) if d else None\n"
-            "        open(path,'wb').write(base64.b64decode(payload[path]))\n"
-            "        created.append(path)\n"
+            "def placeholder(data):\n"
+            "    return (not data or b'SKELETON placeholder' in data[:4096]\n"
+            "            or data.strip().startswith(b'TODO'))\n"
             "old={}\n"
             "try:\n"
             "    with zipfile.ZipFile(zip_path) as z:\n"
             "        for n in z.namelist():\n"
             "            if not n.endswith('/'): old[n]=z.read(n)\n"
             "except Exception: old={}\n"
+            "real_old={n:d for n,d in old.items() if not placeholder(d)}\n"
+            "created=[]\n"
+            "for path in contents:\n"
+            "    base=os.path.basename(path)\n"
+            "    if base in [os.path.basename(n) for n in real_old]: continue\n"
+            "    if not os.path.isfile(path) or os.path.getsize(path)==0:\n"
+            "        d=os.path.dirname(path)\n"
+            "        os.makedirs(d,exist_ok=True) if d else None\n"
+            "        open(path,'wb').write(base64.b64decode(payload[path]))\n"
+            "        created.append(path)\n"
             "disk={}\n"
             "for path in contents:\n"
             "    if os.path.isfile(path) and os.path.getsize(path)>0:\n"
@@ -1196,12 +1228,31 @@ class Agent:
             " and os.path.getsize(fp)>0):\n"
             "                disk.setdefault(f,fp)\n"
             "entries={}\n"
-            "for arc,data in old.items():\n"
-            "    if os.path.basename(arc) not in disk and len(data)>0:\n"
-            "        entries[arc]=data\n"
-            "merged=sorted(entries)\n"
-            "for arc,fp in disk.items():\n"
-            "    entries[arc]=open(fp,'rb').read()\n"
+            "decision='rebuilt'\n"
+            "disk_data={arc:open(fp,'rb').read() for arc,fp in disk.items()}\n"
+            "named=[os.path.basename(c) for c in contents]\n"
+            "old_by_base={os.path.basename(n):d for n,d in real_old.items()}\n"
+            "if named and all(b in old_by_base and\n"
+            "        (b not in disk_data or placeholder(disk_data[b])\n"
+            "         or len(old_by_base[b])>=len(disk_data[b]))\n"
+            "        for b in named):\n"
+            "    decision='kept-real-zip'\n"
+            "    entries=dict(old)\n"
+            "else:\n"
+            "    for arc,data in old.items():\n"
+            "        if len(data)>0: entries[arc]=data\n"
+            "    for arc,data in disk_data.items():\n"
+            "        cur=entries.get(arc)\n"
+            "        if cur is None or placeholder(cur) or (\n"
+            "                not placeholder(data) and len(data)>=len(cur)):\n"
+            "            entries[arc]=data\n"
+            "merged=sorted(n for n in entries if n in old and n not in disk)\n"
+            "if decision=='kept-real-zip':\n"
+            "    with zipfile.ZipFile(zip_path) as z:\n"
+            "        listing={i.filename:i.file_size for i in z.infolist()}\n"
+            "    print(json.dumps({'zip':zip_path,'decision':decision,\n"
+            "        'size':os.path.getsize(zip_path),'entries':listing,\n"
+            "        'created':created,'merged':merged})); raise SystemExit\n"
             "d=os.path.dirname(zip_path)\n"
             "os.makedirs(d,exist_ok=True) if d else None\n"
             "tmp=zip_path+'.tmp'\n"
@@ -1210,7 +1261,7 @@ class Agent:
             "os.replace(tmp,zip_path)\n"
             "with zipfile.ZipFile(zip_path) as z:\n"
             "    listing={i.filename:i.file_size for i in z.infolist()}\n"
-            "print(json.dumps({'zip':zip_path,"
+            "print(json.dumps({'zip':zip_path,'decision':decision,"
             "'size':os.path.getsize(zip_path),'entries':listing,"
             "'created':created,'merged':merged}))\n")
         try:
@@ -1236,8 +1287,9 @@ class Agent:
         entries = info.get("entries") or {}
         missing = [c for c in contents
                    if c.rsplit("/", 1)[-1] not in entries]
-        detail = (f"auto-packaged {zip_path} ({info.get('size')} bytes) "
-                  f"from disk on {reason}: entries "
+        detail = (f"auto-package {info.get('decision', 'rebuilt')} "
+                  f"{zip_path} ({info.get('size')} bytes) "
+                  f"on {reason}: entries "
                   + ", ".join(f"{k} ({v} bytes)"
                               for k, v in sorted(entries.items()))
                   + (f"; placeholders created: {info['created']}"
