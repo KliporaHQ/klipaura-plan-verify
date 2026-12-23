@@ -29,8 +29,8 @@ import httpx
 import websockets
 
 MAX_FRAME = 16 * 2**20
-TOOL_RESULT_CAP = 8_000          # chars returned to the model per tool call
-CONTEXT_SOFT_CAP = 140_000        # chars before old tool results are shrunk
+TOOL_RESULT_CAP = 6_000          # chars returned to the model per tool call
+CONTEXT_SOFT_CAP = 100_000        # chars before old tool results are shrunk
 DEFAULT_MAX_TURNS = 130
 
 
@@ -452,7 +452,7 @@ do not spend remaining budget on polish.
 key results, and how constraints were verified, plus deliverables = exact paths of \
 every deliverable file (the harness checks each exists and is non-empty).
 
-HARD RULE — WRITE EARLY, PRODUCE DELIVERABLES: the harness pre-creates structured skeleton placeholders for deliverable files named in the instruction (never overwriting existing files). Skeletons are NOT production: you must fill/replace every one with real content. Only writes to deliverable locations count — output/ paths, workdir-root deliverable files, or exact paths named in the instruction, with deliverable extensions. Helper/read/search scripts and anything under /tmp NEVER count. Write incrementally after every calculation. Cap recon to essentials: batch reads, head/tail/grep. Enforcement: no deliverable write by turn 8 triggers a directive; from turn 14 exploration is blocked until a deliverable write; at 40% of the time budget or turn 40, if skeletons are still unchanged, a PRODUCTION gate blocks read_file/mcp_call and any exec not generating deliverables.
+HARD RULE — WRITE EARLY, PRODUCE DELIVERABLES: the harness pre-creates structured skeleton placeholders for deliverable files named in the instruction (never overwriting existing files). Skeletons are NOT production: you must fill/replace every one with real content. Only writes to deliverable locations count — output/ paths, workdir-root deliverable files, or exact paths named in the instruction, with deliverable extensions. Helper/read/search scripts and anything under /tmp NEVER count. Write incrementally after every calculation. Cap recon to essentials: batch reads, head/tail/grep. Enforcement: no deliverable write by turn 8 triggers a directive; from turn 14 exploration is blocked until a deliverable write; at 40% of the time budget or turn 40, if skeletons are still unchanged, a PRODUCTION gate blocks read_file/mcp_call and any exec not generating deliverables. Register the constraint ledger by turn 6 (exploration blocked from turn 10 until you do). If the instruction names a package zip, the harness deterministically rebuilds it from deliverable files on disk before finish/cancel flush — keep the named contents as real files in output/.
 
 Rules: never invent input data — if data is missing, state the assumption and choose \
 the conservative, code-compliant option. If a tool fails, diagnose and retry a \
@@ -487,7 +487,7 @@ class Agent:
                 "off", "0", "false", "no")
         # Budget ceilings (0 disables). Defaults are far above what a 6h
         # task should need, so they only stop runaway loops, not real work.
-        self.max_total_tokens = env_int("HARNESS_MAX_TOTAL_TOKENS", 8_000_000)
+        self.max_total_tokens = env_int("HARNESS_MAX_TOTAL_TOKENS", 3_500_000)
         self.max_tool_calls = env_int("HARNESS_MAX_TOOL_CALLS", 400)
         self.max_ledger_refusals = env_int("HARNESS_MAX_LEDGER_REFUSALS", 3)
         self.mcp = {}
@@ -538,6 +538,12 @@ class Agent:
         self.production_active = False
         self.production_directive_sent = False
         self._production_check_turn = -10
+        # v6: deterministic packaging + ledger enforcement. v5 shipped a
+        # 75-byte empty skeleton zip, score 0.0, no ledger registered,
+        # 6.26M input tokens.
+        self.ledger_directive_sent = False
+        self.package_detail = ""
+        self._packaged_sig = None
 
     def remaining(self):
         return self.deadline - time.monotonic()
@@ -1099,6 +1105,165 @@ class Agent:
                     "incrementally. Only deliverable files are graded.")
         return None
 
+    # -- v6 ledger enforcement ---------------------------------------------
+    def ledger_done(self):
+        return bool(self.ledger) or self.no_constraints_declared
+
+    def ledger_block(self, name):
+        """From turn 10 with no ledger register/declare_none, block
+        exploration. Write/finish/ledger/cancel are never blocked."""
+        if (name in ("exec", "read_file", "mcp_call")
+                and not self.ledger_done()
+                and self.current_turn >= 10):
+            return ("ERROR: LEDGER BLOCK — turn "
+                    f"{self.current_turn} with no constraint ledger. "
+                    "Exploration tools (exec/read_file/mcp_call) are "
+                    "blocked until you call constraint_ledger: "
+                    "action=register with every hard constraint from the "
+                    "instruction, or action=declare_none only if there "
+                    "truly are none. Unregistered broken constraints "
+                    "cap the score. Register now, then continue.")
+        return None
+
+    # -- v6 deterministic packaging -----------------------------------------
+    def package_spec(self):
+        """(zip_path, [content paths]) if instruction names a package
+        zip with listed contents, else (None, [])."""
+        zips = [p for p in self.named_paths if p.lower().endswith(".zip")]
+        if not zips:
+            return None, []
+        zip_path = zips[0]
+        pkg_dir = zip_path.rsplit("/", 1)[0] if "/" in zip_path else ""
+        contents = [p for p in self.named_paths
+                    if not p.lower().endswith(".zip")
+                    and (not pkg_dir or p.startswith(pkg_dir + "/"))]
+        if not contents:
+            contents = [p for p in self.named_paths
+                        if not p.lower().endswith(".zip")]
+        return zip_path, contents
+
+    async def auto_package(self, reason="finish"):
+        """Rebuild the named package zip from deliverable files on disk
+        (output/ + workdir), replacing an empty/skeleton zip. Missing
+        named contents get structured placeholders first. Existing zip
+        entries not on disk are merged, never lost. Verifies the listing
+        and logs the result. Returns detail string ('' if no package)."""
+        zip_path, contents = self.package_spec()
+        if not zip_path:
+            return ""
+        payload = {}
+        for path in contents:
+            content = self._skeleton_content(path)
+            if content is None:
+                content = (f"SKELETON placeholder for "
+                           f"{path.rsplit('/', 1)[-1]} - replace with "
+                           "the real deliverable.\n")
+            payload[path] = base64.b64encode(content.encode()).decode()
+        script = (
+            "import base64,json,os,zipfile\n"
+            f"zip_path={zip_path!r}\n"
+            f"contents={contents!r}\n"
+            f"payload=json.loads({json.dumps(json.dumps(payload))})\n"
+            f"exts={self._DELIV_EXTS!r}\n"
+            "created=[]\n"
+            "for path in contents:\n"
+            "    if not os.path.isfile(path) or os.path.getsize(path)==0:\n"
+            "        d=os.path.dirname(path)\n"
+            "        os.makedirs(d,exist_ok=True) if d else None\n"
+            "        open(path,'wb').write(base64.b64decode(payload[path]))\n"
+            "        created.append(path)\n"
+            "old={}\n"
+            "try:\n"
+            "    with zipfile.ZipFile(zip_path) as z:\n"
+            "        for n in z.namelist():\n"
+            "            if not n.endswith('/'): old[n]=z.read(n)\n"
+            "except Exception: old={}\n"
+            "disk={}\n"
+            "for path in contents:\n"
+            "    if os.path.isfile(path) and os.path.getsize(path)>0:\n"
+            "        disk[os.path.basename(path)]=path\n"
+            "pkg_dir=os.path.dirname(zip_path)\n"
+            f"root_extra={sorted({self._rel_path(f) for f in self.files_written + sorted(self.deliverable_written) if '/' not in self._rel_path(f)})!r}\n"
+            "for fp in root_extra:\n"
+            "    if os.path.isfile(fp) and os.path.getsize(fp)>0:\n"
+            "        disk.setdefault(os.path.basename(fp),fp)\n"
+            "for d in [pkg_dir,'output']:\n"
+            "    if d and os.path.isdir(d):\n"
+            "        for f in sorted(os.listdir(d)):\n"
+            "            fp=os.path.join(d,f) if d!='.' else f\n"
+            "            if (os.path.isfile(fp) and f.lower().endswith(exts)"
+            " and not f.lower().endswith('.zip')"
+            " and os.path.getsize(fp)>0):\n"
+            "                disk.setdefault(f,fp)\n"
+            "entries={}\n"
+            "for arc,data in old.items():\n"
+            "    if os.path.basename(arc) not in disk and len(data)>0:\n"
+            "        entries[arc]=data\n"
+            "merged=sorted(entries)\n"
+            "for arc,fp in disk.items():\n"
+            "    entries[arc]=open(fp,'rb').read()\n"
+            "d=os.path.dirname(zip_path)\n"
+            "os.makedirs(d,exist_ok=True) if d else None\n"
+            "tmp=zip_path+'.tmp'\n"
+            "with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED) as z:\n"
+            "    for arc in sorted(entries): z.writestr(arc,entries[arc])\n"
+            "os.replace(tmp,zip_path)\n"
+            "with zipfile.ZipFile(zip_path) as z:\n"
+            "    listing={i.filename:i.file_size for i in z.infolist()}\n"
+            "print(json.dumps({'zip':zip_path,"
+            "'size':os.path.getsize(zip_path),'entries':listing,"
+            "'created':created,'merged':merged}))\n")
+        try:
+            res = await self.bridge.exec(
+                f"cd {shlex.quote(self.workdir)} 2>/dev/null; "
+                "python3 - <<'PYEOF'\n" + script + "PYEOF", 120)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            self.package_detail = f"auto-package failed ({reason}): {exc}"
+            return self.package_detail
+        info = None
+        for line in (res.get("output") or "").splitlines():
+            try:
+                info = json.loads(line)
+            except Exception:
+                continue
+        if not info:
+            self.package_detail = (
+                f"auto-package failed ({reason}): "
+                f"{truncate(res.get('output') or '', 500)}")
+            return self.package_detail
+        entries = info.get("entries") or {}
+        missing = [c for c in contents
+                   if c.rsplit("/", 1)[-1] not in entries]
+        detail = (f"auto-packaged {zip_path} ({info.get('size')} bytes) "
+                  f"from disk on {reason}: entries "
+                  + ", ".join(f"{k} ({v} bytes)"
+                              for k, v in sorted(entries.items()))
+                  + (f"; placeholders created: {info['created']}"
+                     if info.get("created") else "")
+                  + (f"; merged from old zip: {info['merged']}"
+                     if info.get("merged") else "")
+                  + (f"; WARNING missing named contents: {missing}"
+                     if missing else ""))
+        self.package_detail = detail
+        if zip_path not in self.files_written:
+            self.files_written.append(zip_path)
+        try:
+            await self.bridge.log(detail)
+        except Exception:
+            pass
+        return detail
+
+    async def flush_package(self, reason, timeout=45):
+        """Best-effort packaging on cancel/timeout/error flush; never
+        blocks the done frame for long (cancel budget is seconds)."""
+        try:
+            await asyncio.wait_for(self.auto_package(reason),
+                                   timeout=timeout)
+        except Exception:
+            pass
+
     # -- production gate ---------------------------------------------------
     def production_triggered(self):
         elapsed = time.monotonic() - self.started
@@ -1234,6 +1399,21 @@ class Agent:
                 self.budget_grace_turns += 1
                 if self.budget_grace_turns > 3:
                     break
+            if (turn >= 6 and not self.ledger_done()
+                    and not self.ledger_directive_sent):
+                self.ledger_directive_sent = True
+                messages.append({"role": "system", "content":
+                    "LEDGER DIRECTIVE: it is turn "
+                    f"{turn} and no constraint ledger is registered. "
+                    "Your NEXT tool call must be constraint_ledger: "
+                    "action=register with every hard constraint in the "
+                    "instruction (id, description, type, source), or "
+                    "action=declare_none only if there truly are none. "
+                    "From turn 10, exec/read_file/mcp_call are blocked "
+                    "until the ledger exists. Unregistered broken "
+                    "constraints cap the score; unknown is NOT a pass."})
+                await self.bridge.log(
+                    f"ledger directive injected at turn {turn}")
             if (turn >= 8 and self.write_calls == 0
                     and not self.early_write_directive_sent
                     and not await self.refresh_disk_writes()):
@@ -1297,6 +1477,7 @@ class Agent:
             if not calls:
                 nudges += 1
                 if self.phase == "verify" or nudges > 3:
+                    await self.flush_package("flush")
                     return self.summary(content)
                 messages.append({"role": "user", "content":
                     "Continue with tools. If deliverables are complete and "
@@ -1371,7 +1552,10 @@ class Agent:
                                 "finish proceeding despite blocking ledger "
                                 f"constraints (bounded/deadline escape): "
                                 f"{[cid for cid, _ in blocking]}")
+                        pkg = await self.auto_package("finish")
                         ok, detail = await self.check_deliverables(args)
+                        if pkg:
+                            detail = pkg + "; " + detail
                         # Second empty-claim finish = model confirms MCP-only
                         # deliverable; accept rather than loop forever.
                         if not ok and "no deliverable files claimed" in detail \
@@ -1399,8 +1583,10 @@ class Agent:
                         blocked = prod_block
                     elif self.production_active and name == "exec":
                         # Production-allowed generating exec bypasses the
-                        # early-write block (it IS the deliverable write).
+                        # ledger/early-write blocks (it IS production).
                         blocked = self.circuit_check(name, args)
+                    elif self.ledger_block(name) is not None:
+                        blocked = self.ledger_block(name)
                     else:
                         blocked = self.early_write_block(name) \
                             or self.circuit_check(name, args)
@@ -1416,6 +1602,7 @@ class Agent:
                         result = self.circuit_record(name, args, result)
                 messages.append({"role": "tool", "tool_call_id": call["id"],
                                  "content": result})
+        await self.flush_package("timeout/budget flush")
         return self.summary(self.last_content)
 
     def summary(self, text):
@@ -1426,6 +1613,8 @@ class Agent:
         if self.skeleton_paths and not self.deliverable_written:
             base += (f"\n\nSkeleton placeholders only (unfilled): "
                      f"{', '.join(self.skeleton_paths)}")
+        if self.package_detail and self.package_detail not in base:
+            base += f"\n\n[Deterministic packaging: {self.package_detail}]"
         if "Constraint ledger:" not in base:
             base += f"\n\n{self.ledger_summary()}"
         return base
@@ -1449,6 +1638,8 @@ async def session(ws):
     except Cancelled:
         try:
             if bridge is None: return
+            if agent is not None:
+                await agent.flush_package("cancel", timeout=6)
             files = ", ".join(agent.files_written) if agent else "(unknown)"
             await bridge.done(
                 "Task cancelled by evaluator; deliverables written so far are "
@@ -1461,6 +1652,8 @@ async def session(ws):
         traceback.print_exc(file=sys.stderr)
         try:
             if bridge is None: return
+            if agent is not None:
+                await agent.flush_package("error")
             files = ", ".join(agent.files_written) if agent else "(none)"
             await bridge.done(
                 f"Harness stopped on error ({type(exc).__name__}: {exc}). "

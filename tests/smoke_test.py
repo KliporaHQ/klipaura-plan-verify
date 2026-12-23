@@ -157,11 +157,11 @@ SCRIPT_ABLATION = [
 
 
 SCRIPT_EARLY_WRITE = (
-    [("exec", {"command": f"echo recon-{i}"}, f"Exploring {i}.")
-     for i in range(15)]  # turns 0-14; turn-14 exec must be blocked
+    [("constraint_ledger", {"action": "declare_none"},
+      "No hard constraints; exploring first.")]
+    + [("exec", {"command": f"echo recon-{i}"}, f"Exploring {i}.")
+       for i in range(15)]  # turns 1-15; turn-15 exec must be blocked
     + [
-        ("constraint_ledger", {"action": "declare_none"},
-         "Ledger allowed during block."),
         ("write_file", {"path": "report.md",
                         "content": "# Report\nDesign load = 12 kN.\n"},
          "Writing skeleton/deliverable now."),
@@ -175,7 +175,9 @@ SCRIPT_EARLY_WRITE = (
 
 
 SCRIPT_EXEC_WRITE = (
-    [("exec", {"command": "printf '# Report\\nDesign load = 12 kN.\\n' "
+    [("constraint_ledger", {"action": "declare_none"},
+      "No hard constraints beyond the deliverable.")]
+    + [("exec", {"command": "printf '# Report\\nDesign load = 12 kN.\\n' "
                            "> report.md"},
       "Plan: deliverable report.md, written via exec script.")]
     + [("exec", {"command": f"echo calc-{i}"}, f"Calculating {i}.")
@@ -226,6 +228,58 @@ SCRIPT_V5 = (
                              "wire_schedule.csv and design_basis.md.",
                    "deliverables": ["output/submission.zip"]},
         "Verified.")]
+)
+
+
+SCRIPT_V6_PACKAGE = [
+    ("constraint_ledger",
+     {"action": "register", "constraints": [
+         {"id": "C1", "description": "design load >= 10 kN",
+          "type": "hard", "source": "instruction"}]},
+     "Plan: output/submission.zip with report.md and data.csv."),
+    ("write_file", {"path": "output/report.md",
+                    "content": "# Report\nDesign load = 12 kN (>= 10 kN).\n"},
+     "Writing real report."),
+    ("write_file", {"path": "output/data.csv",
+                    "content": "item,load_kn\nbeam,12\n"},
+     "Writing real data."),
+    ("finish", {"summary": "Package output/submission.zip ready.",
+                "deliverables": ["output/submission.zip"]},
+     "Done early (skeleton zip still empty)."),
+    ("read_file", {"path": "output/report.md"}, "Verifying from disk."),
+    ("constraint_ledger",
+     {"action": "update", "id": "C1", "status": "pass",
+      "evidence": "output/report.md states 12 kN >= 10 kN required"},
+     "Ledger verified."),
+    ("finish", {"summary": "Deliverable: output/submission.zip with "
+                           "report.md and data.csv, load 12 kN.",
+                "deliverables": ["output/submission.zip"]},
+     "Verified; harness must auto-package."),
+]
+
+SCRIPT_LEDGER_BLOCK = (
+    [("exec", {"command": f"echo explore-{i}"}, f"Exploring {i}.")
+     for i in range(12)]  # turns 0-11; turns 10-11 ledger-blocked
+    + [
+        ("constraint_ledger",
+         {"action": "register", "constraints": [
+             {"id": "C1", "description": "design load >= 10 kN",
+              "type": "hard", "source": "instruction"}]},
+         "Registering ledger after block."),
+        ("exec", {"command": "echo after-ledger"}, "Exploration unblocked."),
+        ("write_file", {"path": "report.md",
+                        "content": "# Report\nDesign load = 12 kN.\n"},
+         "Writing deliverable."),
+        ("finish", {"summary": "Wrote report.md",
+                    "deliverables": ["report.md"]}, "Done early."),
+        ("read_file", {"path": "report.md"}, "Verifying from disk."),
+        ("constraint_ledger",
+         {"action": "update", "id": "C1", "status": "pass",
+          "evidence": "report.md states 12 kN >= 10 kN required"},
+         "Ledger verified."),
+        ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                    "deliverables": ["report.md"]}, "Verified."),
+    ]
 )
 
 
@@ -689,13 +743,84 @@ async def main():
     finally:
         proc.terminate(); model.shutdown()
 
+    # ---- Test 11: v6 auto-package replaces empty skeleton zip ----
+    model, mport, model_cls = start_model(script=SCRIPT_V6_PACKAGE)
+    proc = start_harness(mport, 18775)
+    await wait_ready(proc, 18775)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(
+                18775, workdir,
+                instruction="Produce output/submission.zip containing "
+                            "report.md and data.csv stating a design "
+                            "load of at least 10 kN.")
+            import zipfile as _zf
+            zpath = os.path.join(workdir, "output/submission.zip")
+            zsize = os.path.getsize(zpath) if os.path.isfile(zpath) else 0
+            with _zf.ZipFile(zpath) as z:
+                znames = z.namelist()
+                zreport = (z.read("report.md").decode()
+                           if "report.md" in znames else "")
+                zdata = (z.read("data.csv").decode()
+                         if "data.csv" in znames else "")
+        done = [f for f in frames if f["type"] == "done"]
+        print("TEST11 requests:", requests)
+        print("TEST11 zip:", zsize, znames)
+        print("TEST11 done:", done[0]["final_message"][:300] if done else None)
+        if zsize <= 75:
+            failures.append(f"test11 zip still skeleton-sized ({zsize} bytes)")
+        if "report.md" not in znames or "data.csv" not in znames:
+            failures.append(f"test11 zip missing named contents {znames}")
+        if "12 kN" not in zreport or "beam,12" not in zdata:
+            failures.append("test11 zip contents are not the real files")
+        if not done or "auto-packaged output/submission.zip" \
+                not in done[0]["final_message"]:
+            failures.append("test11 auto-package detail missing from done")
+        if not done or "deliverables verified on disk" \
+                not in done[0]["final_message"]:
+            failures.append("test11 finish not accepted after packaging")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 12: v6 ledger directive + block, then register+finish ----
+    model, mport, model_cls = start_model(script=SCRIPT_LEDGER_BLOCK)
+    proc = start_harness(mport, 18776)
+    await wait_ready(proc, 18776)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            open(os.path.join(workdir, "input.txt"), "w").write(
+                "required >= 10 kN\n")
+            frames, requests = await run_evaluator(18776, workdir)
+            report = open(os.path.join(workdir, "report.md")).read()
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST12 requests:", requests)
+        print("TEST12 done:", done[0]["final_message"][:200] if done else None)
+        if "LEDGER DIRECTIVE" not in bodies:
+            failures.append("test12 ledger directive not sent to model")
+        if "LEDGER BLOCK" not in bodies:
+            failures.append("test12 ledger tool block not sent to model")
+        # execs: recon + skeleton + turns 0-9 (10) + early-write disk
+        # check (1) + after-ledger exec (1) + checker (1) = 15.
+        # Blocked turns 10-11 must NOT appear.
+        if requests.count("exec") != 15:
+            failures.append(f"test12 expected 15 execs (blocked excluded), "
+                            f"got {requests}")
+        if "12 kN" not in report or not done:
+            failures.append("test12 report/done incorrect after ledger")
+        if not done or "Constraint ledger: 1/1 hard constraints pass" \
+                not in done[0]["final_message"]:
+            failures.append("test12 ledger summary missing from done frame")
+    finally:
+        proc.terminate(); model.shutdown()
+
     if failures:
         print("SMOKE FAIL:", failures)
         sys.exit(1)
     print("SMOKE PASS: happy path + verify gate + cancel + MCP + deterministic "
           "checker + constraint ledger + circuit breaker + ablation switch "
           "+ early-write enforcement + exec-write detection "
-          "+ v5 skeleton/production gate")
+          "+ v5 skeleton/production gate + v6 auto-package/ledger block")
 
 
 if __name__ == "__main__":
