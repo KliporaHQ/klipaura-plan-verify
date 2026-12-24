@@ -241,7 +241,7 @@ SCRIPT_V6_PACKAGE = [
                     "content": "# Report\nDesign load = 12 kN (>= 10 kN).\n"},
      "Writing real report."),
     ("write_file", {"path": "output/data.csv",
-                    "content": "item,load_kn\nbeam,12\n"},
+                    "content": "item,load_kn\nbeam,12\ncolumn,9\n"},
      "Writing real data."),
     ("finish", {"summary": "Package output/submission.zip ready.",
                 "deliverables": ["output/submission.zip"]},
@@ -376,6 +376,46 @@ SCRIPT_V10 = [
      "Replacing placeholders with computed values."),
     ("finish", {"summary": "Deliverable: report.md, load 12.4 kN, C1 pass.",
                 "deliverables": ["report.md"]},
+     "Verified; finishing."),
+]
+
+
+SCRIPT_V11 = [
+    ("constraint_ledger", {"action": "declare_none"},
+     "Plan: register + plan tables per binding checklist."),
+    ("write_file", {"path": "output/constraint_register.csv",
+                    "content": "id,value,limit,verdict\n"
+                               "R06,12.4 kN,>= 10 kN,pass\n"
+                               "C3,0.8,<= 1.0,pass\n"},
+     "Writing register missing R12 and H2_wind."),
+    ("write_file", {"path": "output/plan.csv",
+                    "content": "item,qty\n"},
+     "Writing header-only plan table."),
+    ("finish", {"summary": "Wrote tables.",
+                "deliverables": ["output/constraint_register.csv",
+                                 "output/plan.csv"]},
+     "Done early."),
+    ("read_file", {"path": "output/constraint_register.csv"},
+     "Verifying from disk."),
+    ("finish", {"summary": "Deliverables: output/constraint_register.csv "
+                           "and output/plan.csv.",
+                "deliverables": ["output/constraint_register.csv",
+                                 "output/plan.csv"]},
+     "Finishing with missing IDs + empty table (must refuse)."),
+    ("write_file", {"path": "output/constraint_register.csv",
+                    "content": "id,value,limit,verdict\n"
+                               "R06,12.4 kN,>= 10 kN,pass\n"
+                               "R12,3.1 mm,<= 5 mm,pass\n"
+                               "H2_wind,1.42 kPa,<= 1.50 kPa,pass\n"
+                               "C3,0.8,<= 1.0,pass\n"},
+     "Register now carries every binding ID with numbers."),
+    ("write_file", {"path": "output/plan.csv",
+                    "content": "item,qty\nbeam,4\ncolumn,6\nslab,2\n"},
+     "Plan table now has data rows."),
+    ("finish", {"summary": "Deliverables: output/constraint_register.csv "
+                           "and output/plan.csv, all IDs registered.",
+                "deliverables": ["output/constraint_register.csv",
+                                 "output/plan.csv"]},
      "Verified; finishing."),
 ]
 
@@ -1075,6 +1115,47 @@ async def main():
     finally:
         proc.terminate(); model.shutdown()
 
+    # ---- Test 17: v11 binding checklist IDs + CSV data rows ----
+    model, mport, model_cls = start_model(script=SCRIPT_V11)
+    proc = start_harness(mport, 18780)
+    await wait_ready(proc, 18780)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(
+                18780, workdir,
+                instruction="Produce output/constraint_register.csv and "
+                            "output/plan.csv. Binding constraints R06, "
+                            "R12, H2_wind and C3 must each be registered "
+                            "with value, limit and verdict; plan.csv "
+                            "lists every item row.")
+            register = open(os.path.join(
+                workdir, "output/constraint_register.csv")).read()
+            plan = open(os.path.join(workdir, "output/plan.csv")).read()
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST17 requests:", requests)
+        print("TEST17 done:", done[0]["final_message"][:300] if done else None)
+        if "BINDING CHECKLIST" not in bodies:
+            failures.append("test17 checklist not injected into briefing")
+        for cid in ("R06", "R12", "H2_wind", "C3"):
+            if cid not in bodies.split("verdict (register every one in the ledger too):")[1][:300]:
+                failures.append(f"test17 checklist missing {cid}")
+        if "binding checklist FAILED" not in bodies:
+            failures.append("test17 checklist finish refusal missing")
+        refusal = bodies.split("binding checklist FAILED")[-1]
+        if "R12" not in refusal or "H2_wind" not in refusal:
+            failures.append("test17 refusal does not list missing IDs")
+        if "data row" not in refusal:
+            failures.append("test17 refusal does not flag header-only CSV")
+        if "R12" not in register or "H2_wind" not in register:
+            failures.append("test17 final register missing binding IDs")
+        if plan.count("\n") < 3:
+            failures.append("test17 final plan.csv lacks data rows")
+        if not done or "deliverables verified on disk" \
+                not in done[0]["final_message"]:
+            failures.append("test17 finish not accepted after fix")
+    finally:
+        proc.terminate(); model.shutdown()
 
     if failures:
         print("SMOKE FAIL:", failures)
@@ -1085,7 +1166,8 @@ async def main():
           "+ v5 skeleton/production gate + v6 auto-package/ledger block "
           "+ v7 opencode header/real-zip guard "
           "+ v8 hard production deadlines + v9 token diet shrink "
-          "+ v10 numeric ledger/placeholder gate")
+          "+ v10 numeric ledger/placeholder gate "
+          "+ v11 binding checklist IDs/CSV rows")
 
 
 if __name__ == "__main__":
