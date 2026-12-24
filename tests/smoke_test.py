@@ -340,6 +340,46 @@ SCRIPT_V8 = (
 )
 
 
+SCRIPT_V10 = [
+    ("constraint_ledger",
+     {"action": "register", "constraints": [
+         {"id": "C1", "description": "design load TBD",
+          "type": "hard", "source": "instruction"}]},
+     "Plan: report.md; registering placeholder constraint (must reject)."),
+    ("constraint_ledger",
+     {"action": "register", "constraints": [
+         {"id": "C1", "description": "design load >= 10 kN",
+          "type": "hard", "source": "instruction", "limit": ">= 10 kN"}]},
+     "Registering C1 with numeric limit."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nConstraint register: C1 value TBD "
+                               "limit 10 kN verdict TODO\n"},
+     "Writing draft with placeholders."),
+    ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]},
+     "Done early."),
+    ("read_file", {"path": "report.md"}, "Verifying from disk."),
+    ("constraint_ledger",
+     {"action": "update", "id": "C1", "status": "pass",
+      "evidence": "value TBD vs limit 10 kN"},
+     "Placeholder verdict (must reject)."),
+    ("constraint_ledger",
+     {"action": "update", "id": "C1", "status": "pass",
+      "value": "12.4 kN", "limit": ">= 10 kN", "verdict": "pass",
+      "evidence": "report calc: 12.4 kN >= 10 kN required"},
+     "Computed verdict with numbers."),
+    ("finish", {"summary": "Deliverable: report.md, load 12.4 kN.",
+                "deliverables": ["report.md"]},
+     "Finishing with placeholders in file (must refuse)."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nConstraint register: C1 value "
+                               "12.4 kN limit >= 10 kN verdict pass\n"},
+     "Replacing placeholders with computed values."),
+    ("finish", {"summary": "Deliverable: report.md, load 12.4 kN, C1 pass.",
+                "deliverables": ["report.md"]},
+     "Verified; finishing."),
+]
+
+
 class MockModel(BaseHTTPRequestHandler):
     script = SCRIPT1
     delay = 0
@@ -538,9 +578,9 @@ async def main():
         print("TEST1 done:", done[0]["final_message"] if done else None)
         print("TEST1 usage frames:", len(usage))
         # last exec = deterministic deliverable checker
-        # recon + skeleton + 2 model execs + write + read + checker
+        # recon + skeleton + 2 model execs + write + read + placeholder scan + checker
         if requests != ["exec", "exec", "exec", "exec", "write_file",
-                        "read_file", "exec"]:
+                        "read_file", "exec", "exec"]:
             failures.append(f"test1 unexpected request sequence {requests}")
         if "12 kN" not in report:
             failures.append("test1 report.md missing calculation")
@@ -672,10 +712,10 @@ async def main():
             failures.append("test6 breaker trip message not sent to model")
         if "identical call already failed" not in bodies:
             failures.append("test6 blocked-retry message not sent to model")
-        # execs: recon + skeleton + 2 failing + 1 pivot + checker.
+        # execs: recon + skeleton + 2 failing + 1 pivot + placeholder scan + checker.
         # The blocked 3rd identical call must NOT appear.
-        if requests.count("exec") != 6:
-            failures.append(f"test6 expected 6 execs (blocked call excluded), "
+        if requests.count("exec") != 7:
+            failures.append(f"test6 expected 7 execs (blocked call excluded), "
                             f"got {requests}")
         if not done or "deliverables verified on disk" not in done[0]["final_message"]:
             failures.append("test6 finish not accepted after pivot")
@@ -722,9 +762,9 @@ async def main():
         if "EARLY-WRITE BLOCK" not in bodies:
             failures.append("test8 early-write tool block not sent to model")
         # execs: recon + skeleton + turns 0-13 (14) + disk-write checks
-        # at directive/block (2) + checker = 19. Blocked turn-14 excluded.
-        if requests.count("exec") != 19:
-            failures.append(f"test8 expected 19 execs (blocked excluded), "
+        # at directive/block (2) + placeholder scan + checker = 20. Blocked turn-14 excluded.
+        if requests.count("exec") != 20:
+            failures.append(f"test8 expected 20 execs (blocked excluded), "
                             f"got {requests}")
         if "12 kN" not in report or not done:
             failures.append("test8 report/done incorrect after write")
@@ -860,10 +900,10 @@ async def main():
         if "LEDGER BLOCK" not in bodies:
             failures.append("test12 ledger tool block not sent to model")
         # execs: recon + skeleton + turns 0-9 (10) + early-write disk
-        # check (1) + after-ledger exec (1) + checker (1) = 15.
+        # check (1) + after-ledger exec (1) + placeholder scan (1) + checker (1) = 16.
         # Blocked turns 10-11 must NOT appear.
-        if requests.count("exec") != 15:
-            failures.append(f"test12 expected 15 execs (blocked excluded), "
+        if requests.count("exec") != 16:
+            failures.append(f"test12 expected 16 execs (blocked excluded), "
                             f"got {requests}")
         if "12 kN" not in report or not done:
             failures.append("test12 report/done incorrect after ledger")
@@ -1004,6 +1044,38 @@ async def main():
     if json.dumps(out) != snapshot:
         failures.append("test15 shrink not idempotent")
 
+    # ---- Test 16: v10 numeric ledger + placeholder finish gate ----
+    model, mport, model_cls = start_model(script=SCRIPT_V10)
+    proc = start_harness(mport, 18779)
+    await wait_ready(proc, 18779)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(18779, workdir)
+            report = open(os.path.join(workdir, "report.md")).read()
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST16 requests:", requests)
+        print("TEST16 done:", done[0]["final_message"][:300] if done else None)
+        if bodies.count("rejected") < 2:
+            failures.append("test16 placeholder ledger entries not rejected")
+        if "Compute the constraint NOW" not in bodies:
+            failures.append("test16 compute-now directive missing")
+        if "placeholder scan FAILED" not in bodies:
+            failures.append("test16 placeholder finish refusal missing")
+        if "report.md" not in bodies.split("placeholder scan FAILED")[-1]:
+            failures.append("test16 placeholder detail lacks file list")
+        if "TBD" in report or "12.4 kN" not in report:
+            failures.append("test16 final report still has placeholders")
+        if not done or "Constraint ledger: 1/1 hard constraints pass" \
+                not in done[0]["final_message"]:
+            failures.append("test16 ledger summary missing from done")
+        if not done or "deliverables verified on disk" \
+                not in done[0]["final_message"]:
+            failures.append("test16 finish not accepted after fix")
+    finally:
+        proc.terminate(); model.shutdown()
+
+
     if failures:
         print("SMOKE FAIL:", failures)
         sys.exit(1)
@@ -1012,7 +1084,8 @@ async def main():
           "+ early-write enforcement + exec-write detection "
           "+ v5 skeleton/production gate + v6 auto-package/ledger block "
           "+ v7 opencode header/real-zip guard "
-          "+ v8 hard production deadlines + v9 token diet shrink")
+          "+ v8 hard production deadlines + v9 token diet shrink "
+          "+ v10 numeric ledger/placeholder gate")
 
 
 if __name__ == "__main__":

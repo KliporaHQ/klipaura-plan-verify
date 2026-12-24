@@ -424,7 +424,7 @@ TOOLS = [
             "required": ["server", "tool"]}}},
     {"type": "function", "function": {
         "name": "constraint_ledger",
-        "description": "Hard-constraint ledger. action=register early (plan phase) with constraints=[{id, description, type ('hard' default or 'soft'), source}]; action=update with id, status (pass/fail/unknown/blocked/infeasible) and evidence (required for pass/fail/infeasible); action=declare_none only if the task truly has no hard constraints; action=list to view. Finish is deterministically refused while any hard constraint is unknown/fail/blocked — unknown is NOT a pass.",
+        "description": "Hard-constraint ledger (GRADED — the constraint register in your deliverables must match it). action=register early with constraints=[{id, description (state the numeric limit, e.g. 'load >= 10 kN'), type, source, limit}]; action=update with id, status (pass/fail/blocked/infeasible), value (computed numeric result with unit), limit (numeric limit with unit), verdict (pass/fail) and evidence. Placeholder/TBD/TODO/unknown entries are REJECTED — compute the number now, then register/update. action=declare_none only if truly no hard constraints; action=list to view. Finish is refused while any hard constraint is unknown/fail/blocked.",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string",
                        "enum": ["register", "update", "declare_none", "list"]},
@@ -434,13 +434,19 @@ TOOLS = [
                     "description": {"type": "string"},
                     "type": {"type": "string"},
                     "source": {"type": "string"},
-                    "status": {"type": "string"}},
+                    "status": {"type": "string"},
+                    "value": {"type": "string"},
+                    "limit": {"type": "string"},
+                    "verdict": {"type": "string"}},
                 "required": ["id", "description"]}},
             "id": {"type": "string"},
             "status": {"type": "string",
                        "enum": ["pass", "fail", "unknown", "blocked",
                                 "infeasible"]},
-            "evidence": {"type": "string"}},
+            "evidence": {"type": "string"},
+            "value": {"type": "string"},
+            "limit": {"type": "string"},
+            "verdict": {"type": "string"}},
             "required": ["action"]}}},
     {"type": "function", "function": {
         "name": "finish",
@@ -465,7 +471,11 @@ paths/formats, (b) every hard constraint in the instruction (safety, feasibility
 codes, limits, required values), (c) the calculation/design approach. Register every \
 hard constraint immediately with the constraint_ledger tool (action=register; or \
 action=declare_none only if there truly are none). Breaking any hard constraint caps \
-the score, so the ledger governs everything; unknown is NOT a pass.
+the score, so the ledger governs everything; unknown is NOT a pass. EVERY constraint \
+must be computed with numbers: register the numeric limit, then update with computed \
+value + limit + verdict (pass/fail). Placeholder/TBD/TODO/unknown ledger entries are \
+rejected by the tool, and the constraint register in your deliverables is GRADED — a \
+register full of placeholders scores zero for those constraints. Compute now, never defer.
 3. EXECUTE: do the engineering with tools. Write Python scripts for all calculations \
 (never mental arithmetic for graded numbers), keep units explicit and consistent, \
 show working, assumptions, references to codes/standards, and safety factors in the \
@@ -474,8 +484,9 @@ deliverable. Prefer deliverable formats graders can read: .md/.txt/.csv/.json/.p
 does not say, put them in the working directory root with clear names.
 4. VERIFY (independent pass, mandatory before finishing): re-read your deliverable \
 files from disk, re-run or independently check key calculations, audit every ledger \
-constraint against the actual files, update each ledger status with concrete evidence \
-(measured value vs limit), and fix anything that fails. Check file existence, \
+constraint against the actual files, update each ledger status with computed value + \
+limit + verdict, and fix anything that fails. Scan deliverables for placeholder text \
+(TBD/TODO/placeholder/XXX/lorem/SKELETON) — finish is refused while any remains. Check file existence, \
 completeness, formatting, and that numbers in text match numbers in tables/scripts. \
 Once every hard constraint passes and deliverables are verified, finish immediately — \
 do not spend remaining budget on polish.
@@ -532,6 +543,9 @@ class Agent:
         self.ledger = {}
         self.no_constraints_declared = False
         self.ledger_refusals = 0
+        self.placeholder_refusals = 0
+        self.max_placeholder_refusals = env_int(
+            "HARNESS_MAX_PLACEHOLDER_REFUSALS", 3)
         self.no_constraint_nudges = 0
         # Circuit breaker: full failure hash -> count; args key -> tripped
         self.failure_counts = {}
@@ -655,6 +669,10 @@ class Agent:
         lines = []
         for cid, c in self.ledger.items():
             ev = f" — evidence: {c['evidence']}" if c.get("evidence") else ""
+            if c.get("value") or c.get("limit"):
+                ev = (f" — value {c.get('value', '?')} vs limit "
+                      f"{c.get('limit', '?')} verdict "
+                      f"{c.get('verdict', c.get('status', '?'))}" + ev)
             lines.append(f"- {cid} [{c.get('type', 'hard')}/"
                          f"{c.get('status', 'unknown')}] "
                          f"{c.get('description', '')}{ev}")
@@ -663,6 +681,58 @@ class Agent:
         passed = sum(1 for c in hard if c.get("status") == "pass")
         return (f"Constraint ledger: {passed}/{len(hard)} hard constraints "
                 f"pass.\n" + "\n".join(lines))
+
+
+    _PLACEHOLDER_RE = re.compile(
+        r"\b(TBD|TODO|XXX+|placeholder|lorem(\s+ipsum)?|skeleton|"
+        r"to\s+be\s+(determined|confirmed|calculated)|unknown|n/a|"
+        r"pending)\b", re.IGNORECASE)
+    _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+    @classmethod
+    def _placeholder_hit(cls, *texts):
+        for t in texts:
+            m = cls._PLACEHOLDER_RE.search(str(t or ""))
+            if m:
+                return m.group(0)
+        return None
+
+    @classmethod
+    def _numeric(cls, text):
+        return bool(cls._NUMBER_RE.search(str(text or "")))
+
+    def _validate_verdict(self, cid, status, value, limit, verdict,
+                          evidence):
+        """v10: a ledger verdict needs numeric value + limit + verdict.
+        Placeholder entries (cooling 25/29, seismic/division 0/10 in the
+        graded register) score zero — reject them at the tool and make
+        the model compute now. Returns error string or None."""
+        hit = self._placeholder_hit(value, limit, verdict, evidence)
+        if hit:
+            return (f"ERROR: ledger entry for {cid} rejected — placeholder "
+                    f"text '{hit}' is not a verdict. Compute the constraint "
+                    "NOW (run the calculation with exec), then update with "
+                    "numeric value + limit + verdict (pass/fail), e.g. "
+                    "value='12.4 kN', limit='>= 10 kN', verdict='pass'. "
+                    "The constraint register is graded; placeholders "
+                    "score zero.")
+        verdict = (verdict or status).strip().lower()
+        if verdict not in ("pass", "fail", "infeasible"):
+            return (f"ERROR: ledger entry for {cid} rejected — verdict "
+                    f"'{verdict}' is not pass/fail. Compute the constraint "
+                    "NOW and give numeric value + limit + verdict.")
+        # Numeric value+limit: explicit fields, or evidence carrying at
+        # least two numbers (value vs limit).
+        ev_numbers = self._NUMBER_RE.findall(evidence or "")
+        if not (self._numeric(value) and self._numeric(limit)) \
+                and len(ev_numbers) < 2:
+            return (f"ERROR: ledger entry for {cid} rejected — verdict "
+                    f"'{status}' requires numeric value + limit (got "
+                    f"value={value!r}, limit={limit!r}, evidence="
+                    f"{evidence!r}). Compute the constraint NOW, then "
+                    "update with value='<computed number+unit>', "
+                    "limit='<limit number+unit>', verdict='pass'/'fail'.")
+        return None
 
     def ledger_tool(self, args):
         action = (args.get("action") or "").strip().lower()
@@ -689,16 +759,46 @@ class Agent:
                 desc = str(item.get("description") or "").strip()
                 if not cid or not desc:
                     return "ERROR: every constraint needs a non-empty id and description."
-                status = str(item.get("status") or "unknown").strip().lower()
-                if status not in self._LEDGER_STATUSES:
-                    status = "unknown"
+                status = str(item.get("status") or "").strip().lower()
+                value = str(item.get("value") or "").strip()
+                limit = str(item.get("limit") or "").strip()
+                verdict = str(item.get("verdict") or "").strip()
+                hit = self._placeholder_hit(desc, value, limit, verdict)
+                if hit or status == "unknown":
+                    return (f"ERROR: constraint {cid} rejected — "
+                            f"placeholder/unknown entry "
+                            f"('{hit or status}') is not registrable. "
+                            "State the constraint with its numeric limit "
+                            "(e.g. description='design load >= 10 kN', "
+                            "limit='>= 10 kN'); if you claim a verdict, "
+                            "compute it NOW and include numeric value + "
+                            "limit + verdict (pass/fail). The constraint "
+                            "register is graded; placeholders score zero.")
+                if status and status not in self._LEDGER_STATUSES:
+                    return (f"ERROR: status for {cid} must be one of "
+                            f"{self._LEDGER_STATUSES} (omit status at "
+                            "register time if not yet computed).")
+                if status in ("pass", "fail", "infeasible") or verdict:
+                    err = self._validate_verdict(
+                        cid, status or verdict.lower(), value, limit,
+                        verdict, str(item.get("evidence") or ""))
+                    if err:
+                        return err
+                    status = status or verdict.strip().lower()
                 existing = self.ledger.get(cid)
                 self.ledger[cid] = {
                     "description": desc,
                     "type": str(item.get("type") or "hard").strip().lower(),
                     "source": str(item.get("source") or ""),
+                    "value": value or (existing.get("value", "")
+                                       if existing else ""),
+                    "limit": limit or (existing.get("limit", "")
+                                       if existing else ""),
+                    "verdict": verdict or (existing.get("verdict", "")
+                                           if existing else ""),
                     # Re-registering must not erase a verified status.
-                    "status": existing["status"] if existing else status,
+                    "status": existing["status"] if existing
+                              else (status or "unknown"),
                     "evidence": existing.get("evidence", "") if existing else "",
                 }
                 added.append(cid)
@@ -715,11 +815,35 @@ class Agent:
                         f"{list(self.ledger)}. Register it first.")
             if status not in self._LEDGER_STATUSES:
                 return (f"ERROR: status must be one of {self._LEDGER_STATUSES}.")
-            if status in ("pass", "fail", "infeasible") and not evidence:
-                return (f"ERROR: status '{status}' for {cid} requires evidence "
-                        "(measured value vs limit, file/line, or test output). "
-                        "Unknown is not a pass — verify, then update.")
+            if status == "unknown":
+                return (f"ERROR: update for {cid} rejected — 'unknown' is "
+                        "not a verdict. Compute the constraint NOW (exec "
+                        "the calculation), then update with numeric "
+                        "value + limit + verdict (pass/fail).")
+            value = str(args.get("value") or "").strip()
+            limit = str(args.get("limit") or "").strip()
+            verdict = str(args.get("verdict") or "").strip()
+            if status in ("pass", "fail", "infeasible"):
+                if not evidence and not (value and limit):
+                    return (f"ERROR: status '{status}' for {cid} requires "
+                            "numeric value + limit + verdict and evidence "
+                            "(computed value vs limit). Compute it NOW — "
+                            "unknown is not a pass.")
+                err = self._validate_verdict(cid, status, value, limit,
+                                             verdict, evidence)
+                if err:
+                    return err
+            elif self._placeholder_hit(value, limit, verdict, evidence):
+                return (f"ERROR: update for {cid} rejected — placeholder "
+                        "text is not a verdict. Compute the constraint "
+                        "NOW and update with numeric value + limit + "
+                        "verdict (pass/fail).")
             self.ledger[cid]["status"] = status
+            if value:
+                self.ledger[cid]["value"] = value
+            if limit:
+                self.ledger[cid]["limit"] = limit
+            self.ledger[cid]["verdict"] = verdict or status
             if evidence:
                 self.ledger[cid]["evidence"] = evidence
             out = f"Ledger updated: {cid} = {status}.\n" + self.ledger_summary()
@@ -920,6 +1044,58 @@ class Agent:
                              "with the correct deliverables list.")
         detail = ", ".join(f"{p} ({sizes[p]} bytes)" for p in claimed)
         return True, f"deliverables verified on disk: {detail}"
+
+
+    async def placeholder_scan(self, args):
+        """v10 verify gate: count placeholder patterns in deliverables
+        (incl. zip/xlsx/docx/pptx members). Graded registers shipped
+        25/29 placeholders (cooling) and 0/10 computed (seismic/division).
+        Returns (total_count, detail). Scan infrastructure failure does
+        not block finishing."""
+        claimed = [c for c in self.claimed_deliverables(args)
+                   if not c.startswith("/tmp/")]
+        if not claimed:
+            return 0, ""
+        script = (
+            "import re,sys,zipfile\n"
+            "pat=re.compile(rb'\\b(TBD|TODO|XXX+|placeholder|"
+            "lorem(\\s+ipsum)?|SKELETON)\\b',re.I)\n"
+            "for path in sys.argv[1:]:\n"
+            "    hits=[]\n"
+            "    try:\n"
+            "        if zipfile.is_zipfile(path):\n"
+            "            z=zipfile.ZipFile(path)\n"
+            "            for n in z.namelist():\n"
+            "                try: data=z.read(n)\n"
+            "                except Exception: continue\n"
+            "                c=len(pat.findall(data))\n"
+            "                if c: hits.append(f'{n}:{c}')\n"
+            "        else:\n"
+            "            data=open(path,'rb').read()\n"
+            "            c=len(pat.findall(data))\n"
+            "            if c: hits.append(f'file:{c}')\n"
+            "    except Exception:\n"
+            "        continue\n"
+            "    if hits: print(path+'\\t'+','.join(hits))\n")
+        cmd = ("python3 -c " + shlex.quote(script) + " "
+               + " ".join(shlex.quote(c) for c in claimed))
+        try:
+            res = await self.bridge.exec(cmd, 60)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            return 0, f"(placeholder scan could not run: {exc})"
+        total, parts = 0, []
+        for line in (res.get("output") or "").splitlines():
+            if "\t" not in line:
+                continue
+            path, _, hits = line.partition("\t")
+            counts = [int(h.rsplit(":", 1)[-1]) for h in hits.split(",")
+                      if h.rsplit(":", 1)[-1].isdigit()]
+            if counts:
+                total += sum(counts)
+                parts.append(f"{path.strip()} [{hits.strip()}]")
+        return total, "; ".join(parts)
 
     def shrink_context(self, messages):
         """v9 aggressive shrink: keep system + instruction + plan + latest
@@ -1760,6 +1936,34 @@ class Agent:
                                 f"constraints (bounded/deadline escape): "
                                 f"{[cid for cid, _ in blocking]}")
                         pkg = await self.auto_package("finish")
+                        ph_total, ph_detail = (0, "")
+                        if self.verify_gate:
+                            ph_total, ph_detail = \
+                                await self.placeholder_scan(args)
+                        if ph_total > 0 and self.placeholder_refusals \
+                                < self.max_placeholder_refusals \
+                                and self.remaining() > 120:
+                            # Bounded refusals + near-deadline escape
+                            # below guarantee partial deliverable flushes.
+                            self.placeholder_refusals += 1
+                            self.phase = "verify"
+                            result = (
+                                "Finish refused: placeholder scan FAILED "
+                                f"— {ph_total} placeholder(s) "
+                                "(TBD/TODO/placeholder/XXX/lorem/SKELETON) "
+                                f"in deliverables: {ph_detail}. Replace "
+                                "every placeholder with computed values "
+                                "(every constraint: numeric value + limit "
+                                "+ verdict; the register is graded), "
+                                "verify from disk, then call finish again.")
+                            messages.append(
+                                {"role": "tool", "tool_call_id": call["id"],
+                                 "content": result})
+                            continue
+                        if ph_total > 0:
+                            await self.bridge.log(
+                                "finish proceeding despite placeholders "
+                                f"(bounded/deadline escape): {ph_detail}")
                         ok, detail = await self.check_deliverables(args)
                         if pkg:
                             detail = pkg + "; " + detail
