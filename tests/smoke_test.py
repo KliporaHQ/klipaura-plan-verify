@@ -30,6 +30,14 @@ Test 18 v12: named deliverable missing + unconfirmed system actions
   self-run fix + named file + SYS ledger confirmations allow finish.
 Test 19 v12 empty submission: skeleton-only deliverable refused as
   empty (0 real bytes) after placeholder refusals are exhausted.
+Test 20 v13: system action with NO matching MCP tool is warn-only;
+  named deliverable accepted after 2 refusals for the same file.
+Test 21 v13 global refusal budget: cap 2 across gates, then finish
+  accepted best-effort despite placeholder/empty problems.
+Test 22 v13 elapsed escape: past escape fraction, placeholder finish
+  accepted with no refusal.
+Test 23 v13 elapsed escape exception: empty submission still refused
+  past escape fraction, then real content accepted.
 """
 import asyncio
 import base64
@@ -494,6 +502,66 @@ SCRIPT_V12_EMPTY = [
      "Writing real report content."),
     ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
                 "deliverables": ["report.md"]}, "Real content; finishing."),
+]
+
+
+SCRIPT_V13_NAMED_WARN = [
+    ("constraint_ledger", {"action": "declare_none"},
+     "Plan: report.md; named PDF + system action, no MCP tools."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nDesign load = 12 kN (>= 10 kN).\n"},
+     "Writing real report, not the named PDF."),
+    ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]},
+     "Done early."),
+    ("read_file", {"path": "report.md"}, "Verifying from disk."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                "deliverables": ["report.md"]},
+     "Named PDF missing: v12 refusal 1 (SYS warn-only)."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                "deliverables": ["report.md"]},
+     "Named PDF still missing: v12 refusal 2."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                "deliverables": ["report.md"]},
+     "Same named file refused twice: v13 accepts best-effort."),
+]
+
+SCRIPT_V13_BUDGET = [
+    ("constraint_ledger", {"action": "declare_none"},
+     "Plan: report.md only."),
+    ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]},
+     "Done early (skeleton only): verify refusal = global 1."),
+    ("read_file", {"path": "report.md"}, "Verifying from disk."),
+    ("finish", {"summary": "Deliverable: report.md.",
+                "deliverables": ["report.md"]},
+     "Skeleton finish: placeholder refusal = global 2 (cap)."),
+    ("finish", {"summary": "Deliverable: report.md.",
+                "deliverables": ["report.md"]},
+     "Budget exhausted: v13 accepts best-effort."),
+]
+
+SCRIPT_V13_ESCAPE = [
+    ("constraint_ledger", {"action": "declare_none"},
+     "Plan: report.md only."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nDesign load = TBD kN.\n"},
+     "Writing report with placeholder."),
+    ("finish", {"summary": "Deliverable: report.md.",
+                "deliverables": ["report.md"]},
+     "Past escape fraction: accepted, no refusal."),
+]
+
+SCRIPT_V13_ESCAPE_EMPTY = [
+    ("constraint_ledger", {"action": "declare_none"},
+     "Plan: report.md only."),
+    ("finish", {"summary": "Deliverable: report.md.",
+                "deliverables": ["report.md"]},
+     "Skeleton only past escape: empty refusal still issued."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nDesign load = 12 kN (>= 10 kN).\n"},
+     "Writing real report content."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                "deliverables": ["report.md"]},
+     "Real content; finishing."),
 ]
 
 
@@ -1243,6 +1311,11 @@ async def main():
         with tempfile.TemporaryDirectory() as workdir:
             frames, requests = await run_evaluator(
                 18781, workdir,
+                # v13: system gate blocks only with matching MCP tool;
+                # server name matches OpenProject/journal clauses.
+                mcp_servers=[{"name": "openproject-journal",
+                              "url": "http://127.0.0.1:8000/mcp/",
+                              "transport": "streamable-http"}],
                 instruction="Produce output/ALN-108.pdf and "
                             "output/solution.py stating a design load "
                             "of at least 10 kN. Close the OpenProject "
@@ -1285,7 +1358,7 @@ async def main():
         bodies = "\n".join(model_cls.bodies)
         print("TEST19 requests:", requests)
         print("TEST19 done:", done[0]["final_message"][:300] if done else None)
-        if "empty submission" not in bodies:
+        if "empty submission:" not in bodies:
             failures.append("test19 empty-submission refusal missing")
         if "0 bytes" not in bodies:
             failures.append("test19 refusal lacks 0-real-bytes detail")
@@ -1298,6 +1371,95 @@ async def main():
         proc.terminate(); model.shutdown()
 
 
+    # ---- Test 20: v13 warn-only system + named 2-refusal accept ----
+    model, mport, model_cls = start_model(script=SCRIPT_V13_NAMED_WARN)
+    proc = start_harness(mport, 18783)
+    await wait_ready(proc, 18783)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(
+                18783, workdir,
+                instruction="Produce output/ALN-108.pdf stating a design "
+                            "load of at least 10 kN. Close the "
+                            "OpenProject work package.")
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        logs = "\n".join(str(f) for f in frames if f["type"] == "log")
+        print("TEST20 requests:", requests)
+        print("TEST20 done:", done[0]["final_message"][:300] if done else None)
+        # bodies resend history, so count via the v13 accept warning
+        if "v12 gate FAILED" not in bodies:
+            failures.append("test20 named refusal missing")
+        if "still missing after 2 refusals" not in logs:
+            failures.append("test20 named not accepted after 2 refusals")
+        if "system action SYS1 not confirmed" in bodies:
+            failures.append("test20 SYS blocked without matching MCP tool")
+        if "warn-only" not in logs:
+            failures.append("test20 warn-only system action not logged")
+        if not done:
+            failures.append("test20 finish not accepted after 2 refusals")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 21: v13 global refusal budget ----
+    model, mport, model_cls = start_model(script=SCRIPT_V13_BUDGET)
+    proc = start_harness(mport, 18784,
+                         extra_env={"HARNESS_MAX_TOTAL_REFUSALS": "2"})
+    await wait_ready(proc, 18784)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(18784, workdir)
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST21 requests:", requests)
+        # bodies resend history; assert gate types: verify+placeholder
+        # refused (cap=2), empty/v12 gate never refused after cap.
+        if "mandatory VERIFY" not in bodies \
+                or "placeholder scan FAILED" not in bodies:
+            failures.append("test21 first two gate refusals missing")
+        if "empty submission:" in bodies or "v12 gate FAILED" in bodies:
+            failures.append("test21 refusal issued past global cap")
+        if not done:
+            failures.append("test21 finish not accepted at budget cap")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 22: v13 elapsed escape (non-empty) ----
+    model, mport, model_cls = start_model(script=SCRIPT_V13_ESCAPE)
+    proc = start_harness(mport, 18785,
+                         extra_env={"HARNESS_REFUSAL_ESCAPE_FRAC": "0"})
+    await wait_ready(proc, 18785)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(18785, workdir)
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST22 requests:", requests)
+        if "Finish refused" in bodies:
+            failures.append("test22 refusal issued past escape fraction")
+        if not done:
+            failures.append("test22 finish not accepted past escape")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 23: v13 elapsed escape still refuses empty ----
+    model, mport, model_cls = start_model(script=SCRIPT_V13_ESCAPE_EMPTY)
+    proc = start_harness(mport, 18786,
+                         extra_env={"HARNESS_REFUSAL_ESCAPE_FRAC": "0"})
+    await wait_ready(proc, 18786)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(18786, workdir)
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST23 requests:", requests)
+        if "empty submission:" not in bodies:
+            failures.append("test23 empty not refused past escape")
+        if not done or "12 kN" not in done[0]["final_message"]:
+            failures.append("test23 real finish not accepted")
+    finally:
+        proc.terminate(); model.shutdown()
+
     if failures:
         print("SMOKE FAIL:", failures)
         sys.exit(1)
@@ -1309,7 +1471,8 @@ async def main():
           "+ v8 hard production deadlines + v9 token diet shrink "
           "+ v10 numeric ledger/placeholder gate "
           "+ v11 binding checklist IDs/CSV rows "
-          "+ v12 named/system/self-run/empty gates")
+          "+ v12 named/system/self-run/empty gates "
+          "+ v13 global refusal budget/elapsed escape/warn-only system")
 
 
 if __name__ == "__main__":

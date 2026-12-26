@@ -499,7 +499,7 @@ do not spend remaining budget on polish.
 key results, and how constraints were verified, plus deliverables = exact paths of \
 every deliverable file (the harness checks each exists and is non-empty).
 
-NAMED DELIVERABLES, SYSTEM ACTIONS, SELF-RUN (v12): every deliverable filename named exactly in the instruction must exist non-empty with real (non-skeleton) content at that exact path (or inside the named package zip) — finish is refused while any named file is missing/empty/skeleton, even if other files are claimed. If the instruction names a system of record (work package, journal, document store, database, spreadsheet app, email, CAD, ticket/portal), a file deliverable alone is NOT sufficient: execute each required system action via mcp_call (close/update/create the row, add journal entries, upload to the document store), register it in the ledger as type="system" (id SYS1, SYS2, ... from the briefing), and update it to pass with evidence (tool used + resulting id/status). Finish is refused until every briefing SYSTEM-OF-RECORD action is confirmed. If a deliverable includes a .py solution/script, you must exec it successfully yourself before finishing (python3 <file> exit 0, after its last edit) and fix any crash — an unrun script that crashes for the grader scores zero. Finish is also refused if total real (non-skeleton) deliverable content is 0 bytes: an empty submission is not gradable.
+NAMED DELIVERABLES, SYSTEM ACTIONS, SELF-RUN (v12): every deliverable filename named exactly in the instruction must exist non-empty with real (non-skeleton) content at that exact path (or inside the named package zip) — finish is refused while any named file is missing/empty/skeleton, even if other files are claimed. If the instruction names a system of record (work package, journal, document store, database, spreadsheet app, email, CAD, ticket/portal), a file deliverable alone is NOT sufficient: execute each required system action via mcp_call (close/update/create the row, add journal entries, upload to the document store), register it in the ledger as type="system" (id SYS1, SYS2, ... from the briefing), and update it to pass with evidence (tool used + resulting id/status). Finish is refused until every briefing SYSTEM-OF-RECORD action is confirmed. If a deliverable includes a .py solution/script, you must exec it successfully yourself before finishing (python3 <file> exit 0, after its last edit) and fix any crash — an unrun script that crashes for the grader scores zero. Finish is also refused if total real (non-skeleton) deliverable content is 0 bytes: an empty submission is not gradable. Refusals are bounded (v13): fix every refusal item in one pass — do not loop re-calling finish unchanged.
 
 EDITED-GUIDE / SPEC-SECTION TASKS: when asked to edit, revise or produce a guide, \
 specification or section based on a source document, reproduce the FULL section at \
@@ -636,6 +636,29 @@ class Agent:
         self.system_actions = self.parse_system_actions(self.instruction)
         self.v12_refusals = 0
         self.max_v12_refusals = env_int("HARNESS_MAX_V12_REFUSALS", 3)
+        # v13 refusal-loop fix: v12 retest division/foundation/eor ran
+        # the full 7200s (vs 500-1100s before) — per-gate bounds stack
+        # (verify+ledger+placeholder+checklist+v12+checker), and each
+        # refusal burns turns/tokens re-fixing. One global budget across
+        # ALL finish gates; past 70% of agent_timeout_sec no new
+        # refusals except empty-submission; named-file gate accepts
+        # after 2 refusals for the same file; system-action gate only
+        # blocks when a discovered MCP tool/server matches the clause
+        # (else warn-only — impossible loops when no such tool exists).
+        # Pre-application 0->0.949 system gate kept where tools match.
+        self.total_refusals = 0
+        self.max_total_refusals = env_int(
+            "HARNESS_MAX_TOTAL_REFUSALS", 6)
+        try:
+            self.refusal_escape_frac = float(os.environ.get(
+                "HARNESS_REFUSAL_ESCAPE_FRAC", "0.70"))
+        except ValueError:
+            self.refusal_escape_frac = 0.70
+        self.named_refusals = {}    # named path -> refusals issued
+        self.max_named_refusals = env_int(
+            "HARNESS_MAX_NAMED_REFUSALS", 2)
+        self.v12_warnings = []      # warn-only v12 items, last scan
+        self._last_named_missing = []
         self.mcp_actions = []       # (tool, args_json) successful calls
         self._tool_seq = 0
         self.py_last_write = {}     # basename -> seq
@@ -643,6 +666,28 @@ class Agent:
 
     def remaining(self):
         return self.deadline - time.monotonic()
+
+    def elapsed_frac(self):
+        if not self.total_seconds:
+            return 0.0
+        return (time.monotonic() - self.started) / self.total_seconds
+
+    def refusal_allowed(self, empty=False):
+        """v13 global finish-refusal budget. Every gate (verify,
+        ledger, placeholder, checklist, v12, checker) draws from it;
+        exhausted -> accept finish best-effort. Past the escape
+        fraction of agent_timeout_sec only an empty submission may
+        still be refused. Near-deadline escape as before."""
+        if self.total_refusals >= self.max_total_refusals:
+            return False
+        if self.remaining() <= 120:
+            return False
+        if not empty and self.elapsed_frac() > self.refusal_escape_frac:
+            return False
+        return True
+
+    def note_refusal(self):
+        self.total_refusals += 1
 
     async def recon(self):
         notes = []
@@ -1337,6 +1382,45 @@ class Agent:
                   for sid, clause in self.system_actions]
         return "\n".join(lines)
 
+    # Generic verbs/filler never prove a matching MCP tool exists.
+    _SYS_GENERIC = _SYS_STOP | {
+        "close", "closed", "update", "create", "add", "upload", "post",
+        "send", "record", "log", "register", "set", "mark", "file",
+        "submit", "enter", "attach", "link", "assign", "transition",
+        "approve", "complete", "rows", "row", "decision", "recording",
+        "required", "using", "via", "new", "all", "any", "per"}
+
+    def discovered_mcp_text(self):
+        """Server names + discovered tool names/descriptions/arg names,
+        lowercased — what the agent could actually call."""
+        parts = []
+        for name, server in (self.mcp or {}).items():
+            parts.append(str(name))
+            for tool in getattr(server, "tools", None) or []:
+                if not isinstance(tool, dict):
+                    continue
+                parts.append(str(tool.get("name") or ""))
+                parts.append(str(tool.get("description") or ""))
+                schema = tool.get("inputSchema") or {}
+                parts.extend((schema.get("properties") or {}).keys())
+        return " ".join(parts).lower()
+
+    def system_action_has_tool(self, clause, discovered=None):
+        """True only if a discovered MCP server/tool matches a
+        distinctive (non-generic) keyword of the clause (v13)."""
+        if discovered is None:
+            discovered = self.discovered_mcp_text()
+        if not discovered.strip():
+            return False
+        words = {w for w in re.findall(r"[a-z][a-z0-9_-]{3,}",
+                                       clause.lower())
+                 if w not in self._SYS_GENERIC}
+        tokens = set(re.findall(r"[a-z][a-z0-9_-]{2,}", discovered))
+        # tool names are snake_case: also match their components
+        tokens |= {p for t in list(tokens)
+                   for p in re.split(r"[-_]", t)}
+        return bool(words & tokens)
+
     def unconfirmed_system_actions(self):
         """SYS actions neither ledger-confirmed pass nor matched by a
         successful mcp_call sharing >=2 distinctive clause keywords."""
@@ -1371,7 +1455,16 @@ class Agent:
         - every system-of-record action confirmed (ledger/mcp match).
         Scan infrastructure failure does not block finishing."""
         problems = []
+        self.v12_warnings = []
+        discovered = self.discovered_mcp_text()
         for sid, clause in self.unconfirmed_system_actions():
+            if not self.system_action_has_tool(clause, discovered):
+                # v13 warn-only: no discovered MCP tool can do this,
+                # blocking would loop forever on an impossible action.
+                self.v12_warnings.append(
+                    f"system action {sid} warn-only (no matching MCP "
+                    f"tool discovered): \"{clause}\"")
+                continue
             problems.append(
                 f"system action {sid} not confirmed executed: "
                 f"\"{clause}\" — execute it via mcp_call, then "
@@ -1442,7 +1535,17 @@ class Agent:
                 raise
             except Exception:
                 real_bytes = None  # infra failure: do not block
+        self._last_named_missing = []
         for p in named_missing:
+            if self.named_refusals.get(p, 0) >= self.max_named_refusals:
+                # v13: same file refused twice already — accept
+                # best-effort instead of looping on it.
+                self.v12_warnings.append(
+                    f"named deliverable {p} still missing after "
+                    f"{self.named_refusals[p]} refusals — accepted "
+                    "best-effort (v13)")
+                continue
+            self._last_named_missing.append(p)
             problems.append(
                 f"named deliverable {p} missing/empty/skeleton-only "
                 "at its exact path (and not a real member of the "
@@ -2264,8 +2367,9 @@ class Agent:
                     blocking = self.blocking_constraints()
                     if self.verify_gate and self.phase != "verify" \
                             and self.finish_refusals < 2 \
-                            and self.remaining() > 120:
+                            and self.refusal_allowed():
                         self.finish_refusals += 1
+                        self.note_refusal()
                         self.phase = "verify"
                         result = ("Finish refused: mandatory VERIFY phase first. "
                                   "Re-read deliverables from disk, check key "
@@ -2277,9 +2381,10 @@ class Agent:
                     elif self.verify_gate and not self.ledger \
                             and not self.no_constraints_declared \
                             and self.no_constraint_nudges < 1 \
-                            and self.remaining() > 120:
+                            and self.refusal_allowed():
                         # Bounded one-time nudge: register, or declare none.
                         self.no_constraint_nudges += 1
+                        self.note_refusal()
                         self.phase = "verify"
                         result = ("Finish refused: no hard constraints are "
                                   "registered in the ledger. Register every "
@@ -2291,11 +2396,12 @@ class Agent:
                                   "Then call finish again.")
                     elif self.verify_gate and blocking \
                             and self.ledger_refusals < self.max_ledger_refusals \
-                            and self.remaining() > 120:
+                            and self.refusal_allowed():
                         # Deterministic assertion: unknown != PASS. Bounded
                         # refusals + near-deadline escape below guarantee a
                         # partial deliverable still flushes.
                         self.ledger_refusals += 1
+                        self.note_refusal()
                         self.phase = "verify"
                         detail = "; ".join(
                             f"{cid} [{c.get('status', 'unknown')}] "
@@ -2321,10 +2427,11 @@ class Agent:
                                 await self.placeholder_scan(args)
                         if ph_total > 0 and self.placeholder_refusals \
                                 < self.max_placeholder_refusals \
-                                and self.remaining() > 120:
+                                and self.refusal_allowed():
                             # Bounded refusals + near-deadline escape
                             # below guarantee partial deliverable flushes.
                             self.placeholder_refusals += 1
+                            self.note_refusal()
                             self.phase = "verify"
                             result = (
                                 "Finish refused: placeholder scan FAILED "
@@ -2349,10 +2456,11 @@ class Agent:
                                 await self.checklist_scan(args)
                         if cl_problems and self.checklist_refusals \
                                 < self.max_checklist_refusals \
-                                and self.remaining() > 120:
+                                and self.refusal_allowed():
                             # Bounded refusals + near-deadline escape
                             # below guarantee partial deliverable flushes.
                             self.checklist_refusals += 1
+                            self.note_refusal()
                             self.phase = "verify"
                             result = (
                                 "Finish refused: binding checklist FAILED "
@@ -2384,12 +2492,21 @@ class Agent:
                         if ok and self.verify_gate:
                             v12_problems, v12_detail = \
                                 await self.v12_scan(args)
+                            for warn in self.v12_warnings:
+                                await self.bridge.log(
+                                    f"v13 warn-only: {warn}")
+                        v12_empty = any(p.startswith("empty submission")
+                                        for p in v12_problems)
                         if v12_problems and self.v12_refusals \
                                 < self.max_v12_refusals \
-                                and self.remaining() > 120:
-                            # Bounded refusals + near-deadline escape
-                            # below guarantee partial deliverable flushes.
+                                and self.refusal_allowed(empty=v12_empty):
+                            # Bounded refusals + v13 global budget /
+                            # elapsed escape guarantee partial flush.
                             self.v12_refusals += 1
+                            self.note_refusal()
+                            for p in self._last_named_missing:
+                                self.named_refusals[p] = \
+                                    self.named_refusals.get(p, 0) + 1
                             self.phase = "verify"
                             result = (
                                 "Finish refused: v12 gate FAILED — "
@@ -2404,12 +2521,23 @@ class Agent:
                             await self.bridge.log(
                                 "finish proceeding despite v12 gate "
                                 f"(bounded/deadline escape): {v12_detail}")
-                        if ok or self.remaining() <= 60:
+                        if ok or self.remaining() <= 60 \
+                                or not self.refusal_allowed():
+                            # v13: global budget exhausted / past 70%
+                            # elapsed -> accept best-effort, no loop.
+                            if not ok:
+                                await self.bridge.log(
+                                    "finish accepted best-effort despite "
+                                    f"checker (v13 budget/escape, "
+                                    f"refusals={self.total_refusals}/"
+                                    f"{self.max_total_refusals}, elapsed="
+                                    f"{self.elapsed_frac():.2f}): {detail}")
                             await self.bridge.log(f"finish accepted: {detail}")
                             return self.summary(
                                 (args.get("summary") or content)
                                 + f"\n\n[Deterministic check: {detail}]")
                         self.checker_refusals += 1
+                        self.note_refusal()
                         self.phase = "verify"
                         result = ("Finish refused: deterministic deliverable "
                                   f"check FAILED — {detail}")
