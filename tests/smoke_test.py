@@ -25,6 +25,11 @@ Test 10 v5: /tmp helper scripts do not satisfy the early-write gate;
   skeletons are filled.
 Test 7 ablation: HARNESS_VERIFY_GATE=off allows immediate finish (no
   verify/ledger refusal) while the deterministic checker still runs.
+Test 18 v12: named deliverable missing + unconfirmed system actions
+  (work package/journal) + unrun crashing solution.py refuse finish;
+  self-run fix + named file + SYS ledger confirmations allow finish.
+Test 19 v12 empty submission: skeleton-only deliverable refused as
+  empty (0 real bytes) after placeholder refusals are exhausted.
 """
 import asyncio
 import base64
@@ -420,6 +425,78 @@ SCRIPT_V11 = [
 ]
 
 
+SCRIPT_V12 = [
+    ("constraint_ledger", {"action": "declare_none"},
+     "Plan: ALN-108.pdf + solution.py + system actions."),
+    ("write_file", {"path": "output/solution.py",
+                    "content": "load = 1.5 + 'kN'\nprint(load)\n"},
+     "Writing solution.py (crashes: float + str, never run)."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nLoad 12 kN.\n"},
+     "Writing an unnamed report instead of the named PDF."),
+    ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]},
+     "Done early."),
+    ("read_file", {"path": "report.md"}, "Verifying from disk."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                "deliverables": ["report.md"]},
+     "Finishing without named PDF/system actions/self-run (must refuse)."),
+    ("exec", {"command": "python3 output/solution.py"},
+     "Self-running solution.py (crashes)."),
+    ("write_file", {"path": "output/solution.py",
+                    "content": "load = 1.5 + 2.5\nprint(load)\n"},
+     "Fixing solution.py crash."),
+    ("exec", {"command": "python3 output/solution.py"},
+     "Self-running fixed solution.py (exit 0)."),
+    ("write_file", {"path": "output/ALN-108.pdf",
+                    "content": "%PDF-fake ALN-108 capacity response, "
+                               "design load 12 kN verified.\n"},
+     "Producing the named ALN-108.pdf."),
+    ("constraint_ledger",
+     {"action": "register", "constraints": [
+         {"id": "SYS1", "description": "Close the OpenProject work package",
+          "type": "system"},
+         {"id": "SYS2", "description": "Add journal rows recording the decision",
+          "type": "system"}]},
+     "Registering system-of-record actions."),
+    ("constraint_ledger",
+     {"action": "update", "id": "SYS1", "status": "pass",
+      "evidence": "mcp update_work_package -> work package 42 Closed"},
+     "Confirming work package closed."),
+    ("constraint_ledger",
+     {"action": "update", "id": "SYS2", "status": "pass",
+      "evidence": "mcp create_journal -> journal rows 7 and 8 created"},
+     "Confirming journal rows added."),
+    ("finish", {"summary": "Deliverables: output/ALN-108.pdf, "
+                            "output/solution.py (self-run exit 0), "
+                            "report.md; SYS1/SYS2 confirmed.",
+                "deliverables": ["output/ALN-108.pdf",
+                                 "output/solution.py", "report.md"]},
+     "All v12 gates satisfied; finishing."),
+]
+
+SCRIPT_V12_EMPTY = [
+    ("constraint_ledger", {"action": "declare_none"},
+     "Plan: report.md only."),
+    ("finish", {"summary": "Wrote report.md", "deliverables": ["report.md"]},
+     "Done early (skeleton only)."),
+    ("read_file", {"path": "report.md"}, "Verifying from disk."),
+    ("finish", {"summary": "Deliverable: report.md.",
+                "deliverables": ["report.md"]}, "Skeleton finish 1."),
+    ("finish", {"summary": "Deliverable: report.md.",
+                "deliverables": ["report.md"]}, "Skeleton finish 2."),
+    ("finish", {"summary": "Deliverable: report.md.",
+                "deliverables": ["report.md"]}, "Skeleton finish 3."),
+    ("finish", {"summary": "Deliverable: report.md.",
+                "deliverables": ["report.md"]},
+     "Skeleton finish 4 (placeholder bound exhausted; v12 empty gate)."),
+    ("write_file", {"path": "report.md",
+                    "content": "# Report\nDesign load = 12 kN (>= 10 kN).\n"},
+     "Writing real report content."),
+    ("finish", {"summary": "Deliverable: report.md, load 12 kN.",
+                "deliverables": ["report.md"]}, "Real content; finishing."),
+]
+
+
 class MockModel(BaseHTTPRequestHandler):
     script = SCRIPT1
     delay = 0
@@ -618,9 +695,10 @@ async def main():
         print("TEST1 done:", done[0]["final_message"] if done else None)
         print("TEST1 usage frames:", len(usage))
         # last exec = deterministic deliverable checker
-        # recon + skeleton + 2 model execs + write + read + placeholder scan + checker
+        # recon + skeleton + 2 model execs + write + read + placeholder
+        # scan + v12 scan + checker
         if requests != ["exec", "exec", "exec", "exec", "write_file",
-                        "read_file", "exec", "exec"]:
+                        "read_file", "exec", "exec", "exec"]:
             failures.append(f"test1 unexpected request sequence {requests}")
         if "12 kN" not in report:
             failures.append("test1 report.md missing calculation")
@@ -752,10 +830,10 @@ async def main():
             failures.append("test6 breaker trip message not sent to model")
         if "identical call already failed" not in bodies:
             failures.append("test6 blocked-retry message not sent to model")
-        # execs: recon + skeleton + 2 failing + 1 pivot + placeholder scan + checker.
-        # The blocked 3rd identical call must NOT appear.
-        if requests.count("exec") != 7:
-            failures.append(f"test6 expected 7 execs (blocked call excluded), "
+        # execs: recon + skeleton + 2 failing + 1 pivot + placeholder
+        # scan + v12 scan + checker. Blocked 3rd call must NOT appear.
+        if requests.count("exec") != 8:
+            failures.append(f"test6 expected 8 execs (blocked call excluded), "
                             f"got {requests}")
         if not done or "deliverables verified on disk" not in done[0]["final_message"]:
             failures.append("test6 finish not accepted after pivot")
@@ -802,9 +880,9 @@ async def main():
         if "EARLY-WRITE BLOCK" not in bodies:
             failures.append("test8 early-write tool block not sent to model")
         # execs: recon + skeleton + turns 0-13 (14) + disk-write checks
-        # at directive/block (2) + placeholder scan + checker = 20. Blocked turn-14 excluded.
-        if requests.count("exec") != 20:
-            failures.append(f"test8 expected 20 execs (blocked excluded), "
+        # at directive/block (2) + placeholder + v12 scans + checker = 21.
+        if requests.count("exec") != 21:
+            failures.append(f"test8 expected 21 execs (blocked excluded), "
                             f"got {requests}")
         if "12 kN" not in report or not done:
             failures.append("test8 report/done incorrect after write")
@@ -940,10 +1018,10 @@ async def main():
         if "LEDGER BLOCK" not in bodies:
             failures.append("test12 ledger tool block not sent to model")
         # execs: recon + skeleton + turns 0-9 (10) + early-write disk
-        # check (1) + after-ledger exec (1) + placeholder scan (1) + checker (1) = 16.
-        # Blocked turns 10-11 must NOT appear.
-        if requests.count("exec") != 16:
-            failures.append(f"test12 expected 16 execs (blocked excluded), "
+        # check (1) + after-ledger exec (1) + placeholder scan (1)
+        # + v12 scan (1) + checker (1) = 17. Blocked turns excluded.
+        if requests.count("exec") != 17:
+            failures.append(f"test12 expected 17 execs (blocked excluded), "
                             f"got {requests}")
         if "12 kN" not in report or not done:
             failures.append("test12 report/done incorrect after ledger")
@@ -1157,6 +1235,69 @@ async def main():
     finally:
         proc.terminate(); model.shutdown()
 
+    # ---- Test 18: v12 named/system/self-run gates ----
+    model, mport, model_cls = start_model(script=SCRIPT_V12)
+    proc = start_harness(mport, 18781)
+    await wait_ready(proc, 18781)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(
+                18781, workdir,
+                instruction="Produce output/ALN-108.pdf and "
+                            "output/solution.py stating a design load "
+                            "of at least 10 kN. Close the OpenProject "
+                            "work package. Add journal rows recording "
+                            "the decision.")
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST18 requests:", requests)
+        print("TEST18 done:", done[0]["final_message"][:300] if done else None)
+        if "SYSTEM-OF-RECORD ACTIONS" not in bodies:
+            failures.append("test18 system actions not in briefing")
+        if "SYS1: Close the OpenProject work package" not in bodies:
+            failures.append("test18 SYS1 clause missing from briefing")
+        if "v12 gate FAILED" not in bodies:
+            failures.append("test18 v12 finish refusal missing")
+        refusal = bodies.split("v12 gate FAILED")[-1]
+        if "output/ALN-108.pdf" not in refusal:
+            failures.append("test18 refusal does not name missing PDF")
+        if "system action SYS1 not confirmed" not in refusal:
+            failures.append("test18 refusal does not flag SYS1")
+        if "system action SYS2 not confirmed" not in refusal:
+            failures.append("test18 refusal does not flag SYS2")
+        if "self-run gate" not in refusal:
+            failures.append("test18 refusal does not flag unrun .py")
+        if not done or "deliverables verified on disk" \
+                not in done[0]["final_message"]:
+            failures.append("test18 finish not accepted after v12 fixes")
+    finally:
+        proc.terminate(); model.shutdown()
+
+    # ---- Test 19: v12 empty-submission hard block ----
+    model, mport, model_cls = start_model(script=SCRIPT_V12_EMPTY)
+    proc = start_harness(mport, 18782)
+    await wait_ready(proc, 18782)
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            frames, requests = await run_evaluator(18782, workdir)
+            report = open(os.path.join(workdir, "report.md")).read()
+        done = [f for f in frames if f["type"] == "done"]
+        bodies = "\n".join(model_cls.bodies)
+        print("TEST19 requests:", requests)
+        print("TEST19 done:", done[0]["final_message"][:300] if done else None)
+        if "empty submission" not in bodies:
+            failures.append("test19 empty-submission refusal missing")
+        if "0 bytes" not in bodies:
+            failures.append("test19 refusal lacks 0-real-bytes detail")
+        if "12 kN" not in report or not done:
+            failures.append("test19 real report/done incorrect")
+        if not done or "deliverables verified on disk" \
+                not in done[0]["final_message"]:
+            failures.append("test19 finish not accepted after real content")
+    finally:
+        proc.terminate(); model.shutdown()
+
+
     if failures:
         print("SMOKE FAIL:", failures)
         sys.exit(1)
@@ -1167,7 +1308,8 @@ async def main():
           "+ v7 opencode header/real-zip guard "
           "+ v8 hard production deadlines + v9 token diet shrink "
           "+ v10 numeric ledger/placeholder gate "
-          "+ v11 binding checklist IDs/CSV rows")
+          "+ v11 binding checklist IDs/CSV rows "
+          "+ v12 named/system/self-run/empty gates")
 
 
 if __name__ == "__main__":

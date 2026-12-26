@@ -499,6 +499,8 @@ do not spend remaining budget on polish.
 key results, and how constraints were verified, plus deliverables = exact paths of \
 every deliverable file (the harness checks each exists and is non-empty).
 
+NAMED DELIVERABLES, SYSTEM ACTIONS, SELF-RUN (v12): every deliverable filename named exactly in the instruction must exist non-empty with real (non-skeleton) content at that exact path (or inside the named package zip) — finish is refused while any named file is missing/empty/skeleton, even if other files are claimed. If the instruction names a system of record (work package, journal, document store, database, spreadsheet app, email, CAD, ticket/portal), a file deliverable alone is NOT sufficient: execute each required system action via mcp_call (close/update/create the row, add journal entries, upload to the document store), register it in the ledger as type="system" (id SYS1, SYS2, ... from the briefing), and update it to pass with evidence (tool used + resulting id/status). Finish is refused until every briefing SYSTEM-OF-RECORD action is confirmed. If a deliverable includes a .py solution/script, you must exec it successfully yourself before finishing (python3 <file> exit 0, after its last edit) and fix any crash — an unrun script that crashes for the grader scores zero. Finish is also refused if total real (non-skeleton) deliverable content is 0 bytes: an empty submission is not gradable.
+
 EDITED-GUIDE / SPEC-SECTION TASKS: when asked to edit, revise or produce a guide, \
 specification or section based on a source document, reproduce the FULL section at \
 full length with your edits applied in place — never a summary, outline, excerpt or \
@@ -623,6 +625,21 @@ class Agent:
         self.checklist_refusals = 0
         self.max_checklist_refusals = env_int(
             "HARNESS_MAX_CHECKLIST_REFUSALS", 3)
+        # v12 gates (grader zeros 25 Dec): wind empty submission
+        # ERR_NO_SUBMISSION; data-hall-mep solution.py crashed unrun;
+        # pre-application named ALN-108 files absent + MCP system
+        # actions (work package close, journal, doc store) never done;
+        # heat not gradable valid=0. Deterministic finish gates:
+        # named files real, system actions confirmed, .py self-run,
+        # real deliverable bytes > 0. Bounded + deadline escape,
+        # skipped under HARNESS_VERIFY_GATE=off ablation.
+        self.system_actions = self.parse_system_actions(self.instruction)
+        self.v12_refusals = 0
+        self.max_v12_refusals = env_int("HARNESS_MAX_V12_REFUSALS", 3)
+        self.mcp_actions = []       # (tool, args_json) successful calls
+        self._tool_seq = 0
+        self.py_last_write = {}     # basename -> seq
+        self.py_last_run = {}       # basename -> seq (exec exit 0)
 
     def remaining(self):
         return self.deadline - time.monotonic()
@@ -786,8 +803,13 @@ class Agent:
                 value = str(item.get("value") or "").strip()
                 limit = str(item.get("limit") or "").strip()
                 verdict = str(item.get("verdict") or "").strip()
-                hit = self._placeholder_hit(desc, value, limit, verdict)
-                if hit or status == "unknown":
+                is_system = str(item.get("type") or "").strip().lower() \
+                    == "system"
+                hit = self._placeholder_hit(
+                    value, limit, verdict) if is_system else \
+                    self._placeholder_hit(desc, value, limit, verdict)
+                if (hit or status == "unknown") and not (
+                        is_system and status != "unknown"):
                     return (f"ERROR: constraint {cid} rejected — "
                             f"placeholder/unknown entry "
                             f"('{hit or status}') is not registrable. "
@@ -801,7 +823,13 @@ class Agent:
                     return (f"ERROR: status for {cid} must be one of "
                             f"{self._LEDGER_STATUSES} (omit status at "
                             "register time if not yet computed).")
-                if status in ("pass", "fail", "infeasible") or verdict:
+                if is_system and status == "pass" and not str(
+                        item.get("evidence") or "").strip():
+                    return (f"ERROR: system action {cid} pass requires "
+                            "evidence: the mcp_call tool used and the "
+                            "resulting id/status in the system of record.")
+                if not is_system and (
+                        status in ("pass", "fail", "infeasible") or verdict):
                     err = self._validate_verdict(
                         cid, status or verdict.lower(), value, limit,
                         verdict, str(item.get("evidence") or ""))
@@ -822,7 +850,9 @@ class Agent:
                     # Re-registering must not erase a verified status.
                     "status": existing["status"] if existing
                               else (status or "unknown"),
-                    "evidence": existing.get("evidence", "") if existing else "",
+                    "evidence": (str(item.get("evidence") or "").strip()
+                                 or (existing.get("evidence", "")
+                                     if existing else "")),
                 }
                 added.append(cid)
             self.no_constraints_declared = False
@@ -846,7 +876,13 @@ class Agent:
             value = str(args.get("value") or "").strip()
             limit = str(args.get("limit") or "").strip()
             verdict = str(args.get("verdict") or "").strip()
-            if status in ("pass", "fail", "infeasible"):
+            if self.ledger[cid].get("type") == "system":
+                if status == "pass" and (not evidence or
+                        self._placeholder_hit(evidence)):
+                    return (f"ERROR: system action {cid} pass requires "
+                            "real evidence: mcp_call tool used + "
+                            "resulting id/status (no placeholder text).")
+            elif status in ("pass", "fail", "infeasible"):
                 if not evidence and not (value and limit):
                     return (f"ERROR: status '{status}' for {cid} requires "
                             "numeric value + limit + verdict and evidence "
@@ -944,6 +980,7 @@ class Agent:
 
     async def run_tool(self, name, args):
         b = self.bridge
+        self._tool_seq += 1
         if name == "constraint_ledger":
             return self.ledger_tool(args)
         if name == "exec":
@@ -953,6 +990,12 @@ class Agent:
                 out += "\n[timed out]"
             if res.get("truncated"):
                 out += "\n[output truncated by evaluator]"
+            if res.get("exit_code") == 0 and not res.get("timed_out"):
+                # v12 self-run evidence: successful exec naming a .py
+                for py in re.findall(r"[\w./-]+\.py\b",
+                                     args.get("command", "")):
+                    self.py_last_run[py.rsplit("/", 1)[-1]] = \
+                        self._tool_seq
             return f"exit_code={res.get('exit_code')}\n{truncate(out)}"
         if name == "read_file":
             res = await b.read_file(args.get("path", ""))
@@ -964,6 +1007,9 @@ class Agent:
             path = args.get("path", "")
             content = (args.get("content") or "").encode()
             res = await b.write_file(path, content, bool(args.get("append")))
+            if res.get("ok") and path.lower().endswith(".py"):
+                self.py_last_write[path.rsplit("/", 1)[-1]] = \
+                    self._tool_seq
             if res.get("ok") and self.is_deliverable_path(path) and \
                     hashlib.sha256(content).hexdigest() != \
                     self.skeleton.get(self._rel_path(path)):
@@ -994,7 +1040,13 @@ class Agent:
             if server is None:
                 return f"unknown MCP server '{args.get('server')}'; available: {list(self.mcp)}"
             reply = await server.call(args.get("tool", ""), args.get("arguments") or {})
-            return truncate(json.dumps(reply, default=str))
+            result = truncate(json.dumps(reply, default=str))
+            if not self._is_failure("mcp_call", result):
+                self.mcp_actions.append((
+                    str(args.get("tool", "")),
+                    json.dumps(args.get("arguments") or {},
+                               default=str)[:2000]))
+            return result
         return f"unknown tool '{name}'"
 
     # -- deterministic deliverable checker --------------------------------
@@ -1236,6 +1288,189 @@ class Agent:
         problems = [ln.strip() for ln in
                     (res.get("output") or "").splitlines() if ln.strip()]
         return problems, "; ".join(problems)
+
+    # -- v12 gates: named files / system actions / self-run / empty -----
+    _SYS_VERB_RE = re.compile(
+        r"\b(close|closed|update|create|add|upload|post|send|record|log|"
+        r"register|set|mark|file|submit|enter|attach|link|assign|"
+        r"transition|approve|complete)\b", re.IGNORECASE)
+    _SYS_NOUN_RE = re.compile(
+        r"\b(work package|journal|document store|openproject|database|"
+        r"spreadsheet|ticket|portal|sharepoint|mailbox|e-?mail|cad model|"
+        r"system of record|document management|records system)\b",
+        re.IGNORECASE)
+    _SYS_STOP = {"the", "and", "with", "from", "that", "this", "into",
+                 "then", "each", "must", "should", "will", "your",
+                 "instruction", "deliverable", "file", "files"}
+
+    @classmethod
+    def parse_system_actions(cls, instruction):
+        """Instruction clauses requiring a system-of-record action
+        (verb + system noun), as [(SYSn, clause)] capped at 12."""
+        actions, seen = [], set()
+        for clause in re.split(r"[.\n;]", instruction or ""):
+            clause = " ".join(clause.split()).strip(" -•*")
+            if not (15 <= len(clause) <= 240):
+                continue
+            if not (cls._SYS_VERB_RE.search(clause)
+                    and cls._SYS_NOUN_RE.search(clause)):
+                continue
+            key = clause.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            actions.append((f"SYS{len(actions) + 1}", clause))
+            if len(actions) >= 12:
+                break
+        return actions
+
+    def system_actions_text(self):
+        if not self.system_actions:
+            return ""
+        lines = ["SYSTEM-OF-RECORD ACTIONS (parsed from the instruction; "
+                 "a file deliverable alone is NOT sufficient — execute "
+                 "each via mcp_call, register in the ledger with "
+                 "type=\"system\" under its SYS id, then update to pass "
+                 "with evidence = tool used + resulting id/status; "
+                 "finish is refused until every one is confirmed):"]
+        lines += [f"- {sid}: {clause}"
+                  for sid, clause in self.system_actions]
+        return "\n".join(lines)
+
+    def unconfirmed_system_actions(self):
+        """SYS actions neither ledger-confirmed pass nor matched by a
+        successful mcp_call sharing >=2 distinctive clause keywords."""
+        out = []
+        for sid, clause in self.system_actions:
+            entry = self.ledger.get(sid)
+            if entry and entry.get("status") == "pass":
+                continue
+            words = {w for w in re.findall(r"[a-z][a-z0-9_-]{3,}",
+                                           clause.lower())
+                     if w not in self._SYS_STOP}
+            matched = any(
+                len(words & set(re.findall(
+                    r"[a-z][a-z0-9_-]{3,}",
+                    (tool + " " + args).lower()))) >= 2
+                for tool, args in self.mcp_actions)
+            if not matched:
+                out.append((sid, clause))
+        return out
+
+    async def v12_scan(self, args):
+        """v12 finish gate, one exec: (problems, detail).
+
+        - every instruction-named deliverable exists non-empty with
+          real content (disk, or real member of a claimed/named zip);
+          unchanged skeleton = missing.
+        - total real (non-skeleton) deliverable bytes > 0 (zip members
+          counted, zip container not double-counted), unless the task
+          is system-action-only with all actions confirmed.
+        - every .py deliverable on disk was exec-run successfully
+          after its last write (checked from harness tool history).
+        - every system-of-record action confirmed (ledger/mcp match).
+        Scan infrastructure failure does not block finishing."""
+        problems = []
+        for sid, clause in self.unconfirmed_system_actions():
+            problems.append(
+                f"system action {sid} not confirmed executed: "
+                f"\"{clause}\" — execute it via mcp_call, then "
+                f"constraint_ledger register id={sid} type=system and "
+                "update status=pass with evidence (tool + resulting "
+                "id/status)")
+        claimed = [c for c in self.claimed_deliverables(args)
+                   if not c.startswith("/tmp/")]
+        paths = list(dict.fromkeys(claimed + list(self.named_paths)))
+        script = (
+            "import hashlib,json,os,sys,zipfile\n"
+            "named=json.loads(sys.argv[1]); skel=json.loads(sys.argv[2])\n"
+            "def real(data,path):\n"
+            "    if not data: return 0\n"
+            "    if hashlib.sha256(data).hexdigest()==skel.get(path):"
+            " return 0\n"
+            "    if b'SKELETON placeholder' in data[:4096]: return 0\n"
+            "    return len(data)\n"
+            "members={}; total=0; seen=set()\n"
+            "for path in sys.argv[3:]:\n"
+            "    if path in seen: continue\n"
+            "    seen.add(path)\n"
+            "    try: data=open(path,'rb').read()\n"
+            "    except Exception: continue\n"
+            "    if zipfile.is_zipfile(path):\n"
+            "        try:\n"
+            "            z=zipfile.ZipFile(path)\n"
+            "            for n in z.namelist():\n"
+            "                try: d=z.read(n)\n"
+            "                except Exception: continue\n"
+            "                r=real(d,n)\n"
+            "                if r: members[n]=max(members.get(n,0),r)\n"
+            "        except Exception: pass\n"
+            "    else:\n"
+            "        total+=real(data,path)\n"
+            "total+=sum(members.values())\n"
+            "print('REAL_BYTES',total)\n"
+            "for p in named:\n"
+            "    ok=False\n"
+            "    try: ok=real(open(p,'rb').read(),p)>0\n"
+            "    except Exception: pass\n"
+            "    if not ok:\n"
+            "        base=os.path.basename(p)\n"
+            "        ok=any((n==p or n.endswith('/'+p)"
+            " or os.path.basename(n)==base) and r>0"
+            " for n,r in members.items())\n"
+            "    if not ok: print('NAMED_MISSING',p)\n"
+            "for path in sys.argv[3:]:\n"
+            "    if path.lower().endswith('.py')"
+            " and os.path.isfile(path):\n"
+            "        print('PY_DELIVERABLE',path)\n")
+        real_bytes, named_missing, py_files = None, [], []
+        if paths:
+            cmd = ("python3 -c " + shlex.quote(script) + " "
+                   + shlex.quote(json.dumps(list(self.named_paths)))
+                   + " " + shlex.quote(json.dumps(self.skeleton))
+                   + " " + " ".join(shlex.quote(p) for p in paths))
+            try:
+                res = await self.bridge.exec(cmd, 60)
+                for line in (res.get("output") or "").splitlines():
+                    if line.startswith("REAL_BYTES "):
+                        real_bytes = int(line.split()[1])
+                    elif line.startswith("NAMED_MISSING "):
+                        named_missing.append(line[14:].strip())
+                    elif line.startswith("PY_DELIVERABLE "):
+                        py_files.append(line[15:].strip())
+            except Cancelled:
+                raise
+            except Exception:
+                real_bytes = None  # infra failure: do not block
+        for p in named_missing:
+            problems.append(
+                f"named deliverable {p} missing/empty/skeleton-only "
+                "at its exact path (and not a real member of the "
+                "package zip) — produce it with real content")
+        system_only = bool(self.system_actions) and not             self.unconfirmed_system_actions()
+        if real_bytes == 0 and not system_only:
+            problems.append(
+                "empty submission: total real (non-skeleton) "
+                "deliverable content is 0 bytes — not gradable; "
+                "write real deliverable files before finishing")
+        if real_bytes is None and not paths and not system_only:
+            problems.append(
+                "empty submission: no deliverable files claimed or "
+                "named and no confirmed system actions — produce "
+                "deliverables (or execute+confirm the system actions)")
+        for p in py_files:
+            base = p.rsplit("/", 1)[-1]
+            if self._HELPER_PY_RE.search(base):
+                continue
+            if self.py_last_run.get(base, 0) <= \
+                    self.py_last_write.get(base, 0):
+                problems.append(
+                    f"self-run gate: deliverable script {p} was never "
+                    "exec-run successfully after its last edit — run "
+                    f"python3 {p} yourself, fix any crash (exit 0 "
+                    "required), then finish")
+        return problems, "; ".join(problems)
+
 
     def shrink_context(self, messages):
         """v9 aggressive shrink: keep system + instruction + plan + latest
@@ -1863,7 +2098,9 @@ class Agent:
                 f"RECON:\n{recon_notes}\n\n"
                 + (skeleton_notes + "\n\n" if skeleton_notes else "")
                 + (self.checklist_text() + "\n\n"
-                   if self.checklist_text() else "") +
+                   if self.checklist_text() else "")
+                + (self.system_actions_text() + "\n\n"
+                   if self.system_actions_text() else "") +
                 "Begin: state your plan (deliverables, hard constraints, "
                 "approach), register every hard constraint with the "
                 "constraint_ledger tool, then execute with tools."},
@@ -2143,6 +2380,30 @@ class Agent:
                                 and self.checker_refusals >= 1:
                             ok = True
                             detail = "no file deliverables (MCP-only confirmed)"
+                        v12_problems, v12_detail = ([], "")
+                        if ok and self.verify_gate:
+                            v12_problems, v12_detail = \
+                                await self.v12_scan(args)
+                        if v12_problems and self.v12_refusals \
+                                < self.max_v12_refusals \
+                                and self.remaining() > 120:
+                            # Bounded refusals + near-deadline escape
+                            # below guarantee partial deliverable flushes.
+                            self.v12_refusals += 1
+                            self.phase = "verify"
+                            result = (
+                                "Finish refused: v12 gate FAILED — "
+                                f"{v12_detail}. Fix every item, verify "
+                                "from disk / in the system of record, "
+                                "then call finish again.")
+                            messages.append(
+                                {"role": "tool", "tool_call_id": call["id"],
+                                 "content": result})
+                            continue
+                        if v12_problems:
+                            await self.bridge.log(
+                                "finish proceeding despite v12 gate "
+                                f"(bounded/deadline escape): {v12_detail}")
                         if ok or self.remaining() <= 60:
                             await self.bridge.log(f"finish accepted: {detail}")
                             return self.summary(
