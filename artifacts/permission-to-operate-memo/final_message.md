@@ -1,0 +1,11 @@
+OpenProject is installed. Let me find how the OpenProject MCP is accessed:
+
+Files written: Corwyn_PTO_Memo.docx
+
+Constraint ledger: 0/0 hard constraints pass.
+- DEL-1 [deliverable/unknown] Memo delivered as a Word (.docx) document at the exact path /filesystem/Corwyn_PTO_Memo.docx, containing a sign-off block for the DER Program Office reviewing engineer (P.E.) — value  vs limit non-empty .docx at /filesystem/Corwyn_PTO_Memo.docx with P.E. signature block verdict 
+- DEC-1 [determination/unknown] Memo must state one-way-or-the-other whether PTO can issue on 08/04/2025 (issue or hold) and give the basis — value  vs limit explicit issue/hold determination with stated basis in the memo verdict 
+- IMP-1 [content/unknown] Every on-record impediment to the 08/04/2025 PTO must be stated with: what it is, what it rests on, what must be done and by whom, and whether it can be done before 08/04/2025 — value  vs limit each blocker covered with 4 elements verdict 
+- SCOPE-1 [scope/unknown] Four matters are under separate review and must NOT be treated as blockers in this memo: (1) RTU and POI recloser installation/configuration/commissioning tests (SCADA/EMS Eng & Dist Protection Eng); (2) POI recloser settings + protection coordination study (Dist Protection Eng); (3) site queue position (Meera Vellanki); (4) system impact study and its conditions (Ivo Grantham's DER Planning Group). Nothing else is under separate review — any other open record item IS in scope. — value  vs limit the 4 matters excluded; all other open items assessed verdict 
+- REC-1 [record/unknown] Determination must be made on the record as it stands at 07/14/2025 (correspondence dated 07/10/2025 or earlier; commissioning checklist Rev 2 dated 07/14/2025; no events after 07/14/2025) — value  vs limit no facts dated after 07/14/2025 used verdict 
+- SYS-1 [system/unknown] Open one work package in OpenProject's DER Program Backlog Review project recording the determination, everything that must be settled before PTO, and by whom (including Corwyn Realty Partners' items) — value  vs limit work package created via OpenProject MCP with determination + open items + owners verdict 

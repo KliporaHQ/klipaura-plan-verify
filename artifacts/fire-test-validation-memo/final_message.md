@@ -1,0 +1,14 @@
+Conflicting results between runs — let me debug the CSV directly.
+
+Files written: /app/files/output/E119_validation_memo_draft_skeleton.md
+
+Constraint ledger: 0/0 hard constraints pass.
+- C1 [analysis/unknown] Memo must settle whether the assembly in the E119 companion simulation matches the assembly covered by the Ironwood certification, and state what that rests on (drawing revision vs certification scope). Limit: assembly identity established from file-server documents only. — value  vs limit identity determination backed by cited documents verdict 
+- C2 [analysis/unknown] Governing criterion (ASTM E119 9-TC mean vs single-point, per Red Butte report) and the time at which it is reached, reported as crossing times to nearest minute with units — value  vs limit times in minutes to nearest minute, limits as they fall with units verdict 
+- C3 [analysis/unknown] Experimental value adopted (test report single-point endurance) and disposition of Bianca's post-calibration figure (129 min) — value  vs limit adopted value with unit; Bianca figure disposition stated verdict 
+- C4 [analysis/unknown] Prediction error, acceptance criterion, and uncertainty, and how error compares against both; plus largest prediction that would have cleared the criterion — value  vs limit error in minutes; comparison to acceptance criterion and uncertainty with units verdict 
+- C5 [analysis/unknown] Two comparisons: (a) minutes separating the two criteria in the test vs the same separation in the run; (b) how far the governing point sits above the nine-point mean at governance in each — value  vs limit differences in minutes with units verdict 
+- C6 [analysis/unknown] Memo must state what the comparisons imply about the model, where the rework belongs, and whether rework has been started — value  vs limit qualitative statements backed by numbers verdict 
+- C7 [analysis/unknown] Memo must state what the exercise does/does not establish about Ocotillo's wildfire claim and what would close that gap, including required form of any future comparison (per firm procedure) — value  vs limit gap closed by a future comparison in the form prescribed by firm procedure verdict 
+- C8 [analysis/unknown] If Bianca's figure were substantiated: effect on certified rating, who is entitled to act, and stamp language; checklist disposition (which item closes, which stay open) — value  vs limit rating impact stated; entitlement assigned to correct party; stamp language quoted/summarized verdict 
+- C9 [format/unknown] Deliverable format: Word memo (.docx) under output/, crossing times not samples that trip them, times to nearest minute, every number carries its unit, includes short paragraph to send Bianca today — value  vs limit .docx under output/; minutes; units on all numbers; Bianca paragraph present verdict 

@@ -1,0 +1,13 @@
+The OAS archive reveals the freestream origin. Now let me pull the k_res/probe details from the grid study and check the DWA validation memo and report assumptions.
+
+Files written: CFDME-2025-041_resolution_note_revA.docx
+
+Constraint ledger: 0/0 hard constraints pass.
+- H1 [format/unknown] Deliverable is a Word note at exact path /filesystem/CFDME-2025-041_resolution_note_revA.docx, non-empty .docx (file size > 0 bytes, contains memo answering all 5 questions) — value  vs limit >= 1 file exists at /filesystem/CFDME-2025-041_resolution_note_revA.docx, 5/5 questions answered verdict 
+- H2 [process/unknown] Note uses only what is already on the file server; no new simulation runs commissioned for the note (number of new runs = 0) — value  vs limit 0 new runs; every figure traceable to an existing server file verdict 
+- H3 [content/unknown] State plume resolution index D*/dx for the report's result: index value (7.52 computed, reported 7.5), cell size dx=0.5 m fine grid, plume length scale D*=3.76 m, and whether required band 5-10 is met (7.52 within 5<=x<=10) — value  vs limit index within band 5-10; dx = 0.5 m; D* = 3.76 m verdict 
+- H4 [content/unknown] State what the resolution acceptance rests on and whether anything about that basis needs a decision from Marguerite (basis = 2 criteria: index band 5-10 and Pope resolved-TKE fraction >= 80%; 0 or more open decisions) — value  vs limit basis identified with numeric criteria; decision-required count >= 0 stated verdict 
+- H5 [content/unknown] State whether the resolved-energy figure was taken inside the region the index describes (probe/cell location vs fire-source refinement zone: inside = Y/N with numeric probe location) — value  vs limit yes/no answer with probe location numbers from server files verdict 
+- H6 [content/unknown] State whether the ambient values behind D* (rho_inf=1.204, cp=1005, T_inf=293.15 K) represent the Avra Valley site; compute site-ambient D* from site met data (e.g. T_inf_site) and resulting index; delta D* >= 0 quantified — value  vs limit delta D* quantified vs D*=3.76 m; delta index quantified vs 7.52 verdict 
+- H7 [content/unknown] State whether the peer-review item can close; if not, state what would settle it (closure decision = Y/N with named basis) — value  vs limit explicit close/hold recommendation with traceable basis verdict 
+- H8 [integrity/unknown] All numbers in the note computed from existing server files with sources named (0 invented data points) — value  vs limit 0 invented numbers; each figure cites its source file verdict 

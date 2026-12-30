@@ -1,0 +1,14 @@
+Two corrections needed (GIR section numbers, and the To/From header check). Let me verify the GIR's actual TOC numbering:
+
+Files written: /filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx
+
+Constraint ledger: 0/9 hard constraints pass.
+- C1 [hard/unknown] Deliverable is a Word file saved at /filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx (exact name given in instruction; working-directory root).
+- C2 [hard/unknown] Memo must use the attached memorandum form (Thelbridge_Verification_Memo_TEMPLATE_v1.docx) and KEEP its sections: letterhead header block, To/From/Date/Subject header, 1. PURPOSE, 2. DOCUMENTS REVIEWED, 3. BASIS OF REVIEW, 4. FINDINGS, 5. CONCLUSION AND RECOMMENDATION, and the Name/Title/Thelbridge/Date signature block. Instructional placeholder text must be replaced with real content.
+- C3 [hard/unknown] Memo is From: Rahul Nimkar, Geotechnical Reviewer; To: Adrian Vance, Project Engineer; copied to Rachel Marlbeck. (Cc line must appear since the instruction requires copying to Rachel Marlbeck.)
+- C4 [hard/unknown] Memo must be issued for Register Item 051, due 07/20/2026 (two days before the 07/22/2026 Level-3 placement). Memo date must be on or before 07/20/2026 and consistent with the register (register last updated 07/15/2026; all open items due 07/20/2026).
+- C5 [hard/unknown] Memo must set out: what was reviewed, the basis applied, the findings with the working behind them, and the disposition. Settlement computation must be shown (working), not just asserted.
+- C6 [hard/unknown] Technical scope of Item 051: Block C spread-footing long-term settlement over compressible CL clay with Cc 0.28, e0 0.92, sigma'p 1,900 psf, 18 ft layer, mid-layer stress increase delta-sigma 900 psf; verified against tolerance 1 in total / 0.5 in differential; reconciliation with the 06/26/2026 monitoring reading of 0.61 in cumulative. These are the register-stated parameters and must be used; no invented data.
+- C7 [hard/unknown] Where something must be produced before Item 051 can be closed, the memo must name that product and who is required to produce it.
+- C8 [hard/unknown] Thelbridge convention: the word 'approved' is not used. Register disposition terms are VERIFIED / VERIFIED WITH COMMENT / NOT VERIFIED (design review). Register item status update must be consistent with these terms.
+- C9 [hard/unknown] All quantitative inputs must come from the project record (Calculation CB-GEO-007, VMT-2025-0109-CON / D2435 consolidation data, geotech report KGI-2024-0417 Rev.2, boring logs, index test data, settlement monitoring records, Spec 31 20 00). Any assumed value must be explicitly flagged as an assumption with a conservative, code-compliant choice.

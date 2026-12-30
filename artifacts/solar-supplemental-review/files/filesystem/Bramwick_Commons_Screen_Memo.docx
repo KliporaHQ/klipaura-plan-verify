@@ -1,0 +1,46 @@
+Alleniom Utilities — DER Program Office
+4200 Veldmere Boulevard, Halston, Alleron 01HA · (612) 555-0100 · alleniom.com
+
+SUPPLEMENTAL REVIEW SCREEN DETERMINATION — SUPPLEMENTAL REVIEW MEMO OF RECORD
+
+Doc no. IS-BRAM-2025-07-14 · Rev v2 · Date 07/14/2025 · Owner Interconnection Studies
+
+To:      Meera Vellanki, Manager, Interconnection Studies
+From:    Interconnection Studies
+Date:    07/14/2025
+Subject: Bramwick Commons Solar (1.8 MW, Feeder ALN-214) — Supplemental Review Screen Determination (Superseding Memo of Record)
+
+1. Project and record basis
+Applicant: Bramwick Commons Solar LLC. Project: Bramwick Commons Solar. Requested capacity: 1.8 MW (ac). Point of interconnection: Feeder ALN-214. Resource type: solar photovoltaic.
+This memo is the supplemental review memo of record issued under SRP-3 Rev 3 (effective 02/10/2025), §3–§6, for the 100%-of-minimum-load solar screen and the remaining supplemental review screens, and supersedes and replaces the earlier countersigned memo IS-BRAM-2025-06-25 (v1, 06/25/2025).
+
+2. Earlier memo (v1) determination and why it is superseded
+The v1 memo (06/25/2025, countersigned by Meera Vellanki) applied the 100%-of-minimum-load screen using:
+(a) a data window of 06/24/2024–06/24/2025 at sixty-minute (60-min) interval cadence, and
+(b) the absolute feeder minimum load of 1.1 MW, which on ALN-214 is an overnight minimum.
+Both basis inputs are inconsistent with SRP-3 Rev 3 §4 as in effect on the screen date. §4 requires the minimum load WITHIN the daytime window 10:00–16:00 (the absolute overnight minimum must not be used), computed from AMI interval data at fifteen-minute intervals aligned to the feeder AMI collection cadence, over the most recent complete twelve (12) calendar months. The v1 analysis therefore understated the governing minimum load (1.1 MW overnight vs. 2.4 MW daytime-window minimum) and FAILED a screen that PASSes when performed to §4. Per SRP-3 §5, where a supplemental review result differs from an earlier determination on the same application, the newer memo supersedes the earlier one; the v1 memo is flagged in the file and a cross-reference is added to its cover. This memo is the reissuance that the procedure calls for.
+
+3. Screen D — 100%-of-minimum-load screen for solar (SRP-3 §4)
+Data source (sole authoritative source per SRP-3 §4): feeder AMI interval data, ALN-214 AMI Interval Load Export (standing export, as of 07/2025), fifteen-minute (15-min) intervals, feeder-aggregate load in kW, AMI system extract.
+Data window: 07/01/2024 00:00 through 06/30/2025 23:45 — the most recent complete twelve (12) calendar months. 365 days × 96 intervals/day = 35,040 intervals; continuity check shows 15-minute cadence with zero gaps.
+Interval exclusions: none. No intervals were excluded for known feeder outages, load transfers, or planned switching during the period reviewed.
+Daytime window evaluated: 10:00–15:45 daily (10:00 through 16:00 window per §4), 40 intervals/day × 365 days = 14,600 intervals available; daytime-window minimum load determined per §4 = 2,400 kW (2.4 MW), first occurring 02/12/2025 11:30 local. (Absolute overnight/feeder minimum for the window is 1,100 kW — noted for record only; it is not the governing value under §4.)
+Comparison: requested capacity 1.8 MW (1,800 kW) vs. daytime-window minimum 2.4 MW (2,400 kW). 1,800 kW ≤ 2,400 kW.
+Screen D: PASSED. The requested DER capacity does not exceed 100% of the daytime-window minimum feeder load.
+
+4. Remaining supplemental review screens (A, B, C, E)
+[To be completed against ALN-214 records as of 07/14/2025 — records pull in progress.]
+
+5. Recommended disposition
+Advance without study agreement on the 100%-of-minimum-load screen. The v1 failed-screen flag on ALN-214 is withdrawn; the Study Agreement package previously prepared for this application is not required for this screen. The application proceeds to completion of screens A, B, C and E per SRP-3 §3, and remains subject to the balance of the DIS-01 evaluation (protection and telemetry requirements per TCS-02) prior to interconnection.
+
+6. Supersession record
+Superseded memo: IS-BRAM-2025-06-25 (v1, 06/25/2025), Bramwick_Commons_Screening_Memo_v1.docx. Flag: this determination reverses the v1 screen result (FAILED → PASSED). Cross-reference to this memo to be added to the v1 cover; v1 cover annotated "SUPERSEDED BY IS-BRAM-2025-07-14".
+
+7. Basis relied upon
+SRP-3 Rev 3 §3 (supplemental review screens), §4 (100%-of-minimum-load screen for solar; daytime window 10:00–16:00; 15-min AMI intervals; most recent complete 12 calendar months; no exclusions absent documented outage/transfer/switching events), §5 (reissuance of a changed determination), §6 (memo-of-record content and filing). ALN-214 AMI Interval Load Export (standing AMI system extract, 07/2025) as the sole authoritative source for Screen D.
+
+Signed:
+Interconnection Studies
+07/14/2025
+File: /DER_Program/Studies/Bramwick_Commons_Screen_Memo.docx
